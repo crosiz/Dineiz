@@ -7,7 +7,7 @@ import "./globals.css";
 import { Navbar } from "@/components/layout/Navbar";
 import { Footer } from "@/components/layout/Footer";
 import { GoogleAnalytics } from "@/components/analytics/GoogleAnalytics";
-import { generateSEOMetadata, generateOrganizationSchema, generateWebSiteSchema, generateSoftwareApplicationSchema } from "@/lib/seo";
+import { generateSEOMetadata, generateOrganizationSchema, generateSoftwareApplicationSchema } from "@/lib/seo";
 
 const inter = Inter({
   subsets: ["latin"],
@@ -37,7 +37,6 @@ export default function RootLayout({
 }) {
   const structuredData = generateSoftwareApplicationSchema();
   const organizationSchema = generateOrganizationSchema();
-  const websiteSchema = generateWebSiteSchema();
 
   return (
     <html
@@ -57,10 +56,7 @@ export default function RootLayout({
           type="application/ld+json"
           dangerouslySetInnerHTML={{ __html: JSON.stringify(organizationSchema) }}
         />
-        <script
-          type="application/ld+json"
-          dangerouslySetInnerHTML={{ __html: JSON.stringify(websiteSchema) }}
-        />
+
 
         {/* GTM Head Script — only loads once a real container ID is configured */}
         {process.env.NEXT_PUBLIC_GTM_ID && (

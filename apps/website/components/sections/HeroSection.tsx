@@ -74,7 +74,7 @@ export function HeroSection() {
             transition={{ duration: 0.5 }}
           >
             <p className="text-sm font-semibold text-brand-700 tracking-wide mb-5">
-              Restaurant POS, built in Pakistan
+              Dineiz — Restaurant POS, built in Pakistan
             </p>
 
             <h1
@@ -85,10 +85,10 @@ export function HeroSection() {
             </h1>
 
             <p className="text-[#6e6e73] text-lg leading-relaxed mb-9 max-w-lg">
-              Billing, kitchen display, tables, staff, and inventory — everything a
-              restaurant runs on, in one system that keeps working when the internet
-              drops, then syncs the moment you're back online, with GST calculated
-              automatically.
+              Dineiz brings billing, kitchen display, tables, staff, and inventory —
+              everything a restaurant runs on, in one system that keeps working when
+              the internet drops, then syncs the moment you&apos;re back online, with GST
+              calculated automatically.
             </p>
 
             <div className="flex flex-col sm:flex-row gap-3 mb-10">

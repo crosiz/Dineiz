@@ -280,8 +280,8 @@ export function generateOrganizationSchema() {
       availableLanguage: ['en', 'ur'],
     },
     sameAs: [
-      'https://instagram.com/dineiz.com',
-      'https://linkedin.com/company/dineiz',
+      'https://www.instagram.com/dineizofficial/',
+      'https://www.linkedin.com/company/dineiz/',
       'https://youtube.com/@dineiz',
     ],
   }
@@ -292,8 +292,8 @@ export function generateWebSiteSchema() {
     '@context': 'https://schema.org',
     '@type': 'WebSite',
     name: 'Dineiz',
-    alternateName: ['Dineiz POS', 'Dineiz Restaurant Software', 'Dineiz.com', 'Dineiz Pakistan'],
-    url: BASE_URL,
+    alternateName: ['Dineiz POS', 'Dineiz Restaurant Software', 'Dineiz Pakistan'],
+    url: `${BASE_URL}/`,
     publisher: {
       '@type': 'Organization',
       name: 'Dineiz',

@@ -41,10 +41,10 @@ export function Footer() {
               Smart billing for Pakistan&apos;s restaurants.
             </p>
             <div className="flex items-center gap-5 mt-2">
-              <a href="https://instagram.com/dineiz.com" aria-label="Instagram" className="text-gray-400 hover:text-[#FF6B35] transition-colors duration-200">
+              <a href="https://www.instagram.com/dineizofficial/" target="_blank" rel="noopener noreferrer" aria-label="Instagram" className="text-gray-400 hover:text-[#FF6B35] transition-colors duration-200">
                 <Instagram size={20} />
               </a>
-              <a href="https://linkedin.com/company/dineiz" aria-label="LinkedIn" className="text-gray-400 hover:text-[#FF6B35] transition-colors duration-200">
+              <a href="https://www.linkedin.com/company/dineiz/" target="_blank" rel="noopener noreferrer" aria-label="LinkedIn" className="text-gray-400 hover:text-[#FF6B35] transition-colors duration-200">
                 <Linkedin size={20} />
               </a>
               <a href="https://wa.me/923141986044" aria-label="WhatsApp" className="text-gray-400 hover:text-[#FF6B35] transition-colors duration-200">

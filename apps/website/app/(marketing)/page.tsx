@@ -10,7 +10,7 @@ import { FAQSection } from "@/components/sections/FAQSection";
 import { HOMEPAGE_FAQS } from "@/lib/faqs";
 import { PricingPreview } from "@/components/sections/PricingPreview";
 import { FinalCTASection } from "@/components/sections/FinalCTASection";
-import { generateSEOMetadata, generateFAQSchema } from "@/lib/seo";
+import { generateSEOMetadata, generateFAQSchema, generateWebSiteSchema } from "@/lib/seo";
 
 export const metadata = generateSEOMetadata({
   title: "Dineiz — Best Restaurant POS System in Pakistan & MENA",
@@ -22,10 +22,15 @@ export const metadata = generateSEOMetadata({
 export const dynamic = 'force-static';
 
 export default function Homepage() {
+  const websiteSchema = generateWebSiteSchema();
   const faqJsonLd = generateFAQSchema(HOMEPAGE_FAQS);
 
   return (
     <>
+      <script
+        type="application/ld+json"
+        dangerouslySetInnerHTML={{ __html: JSON.stringify(websiteSchema) }}
+      />
       <script
         type="application/ld+json"
         dangerouslySetInnerHTML={{ __html: JSON.stringify(faqJsonLd) }}
