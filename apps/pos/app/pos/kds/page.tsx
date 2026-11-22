@@ -1,5 +1,7 @@
 'use client';
 
+import { Modal } from '@/components/ui/Modal';
+import { OrderTypeBadge } from '@/components/OrderStatusBadge';
 import { useState, useEffect, useRef, useCallback } from 'react';
 import { useRouter } from 'next/navigation';
 import { useCartStore } from '@/lib/store';
@@ -7,10 +9,24 @@ import { useSocket } from '@/contexts/SocketContext';
 import { getPosSession, clearPosSession, getToken } from '@/lib/pos-session';
 import { useTerminalSettings } from '@/lib/terminal-settings';
 import { toast } from 'sonner';
-import { Check, Settings, RefreshCw, LogOut, X } from 'lucide-react';
+import { ServiceIllustration } from '@/components/ServiceIllustration';
+import {
+  Check,
+  CheckCircle2,
+  Clock as ClockIcon,
+  Loader2,
+  LogOut,
+  Printer,
+  RefreshCw,
+  Settings,
+  UtensilsCrossed,
+  X,
+} from 'lucide-react';
 import { DineizLogo } from '@/components/ui/DineizLogo';
+import { API_URL } from '@/lib/api';
+import { cachedRead } from '@/lib/cached-read';
+import { recordKitchenReady, kitchenReadyOperations } from '@/lib/offline-kitchen';
 
-const API_URL = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:3001';
 
 interface OrderItem {
   id: string;
@@ -83,6 +99,7 @@ export default function KDSPage() {
   const { socket, isConnected } = useSocket();
 
   const [isMounted, setIsMounted] = useState(false);
+  const [offlineSnapshot, setOfflineSnapshot] = useState(false);
   const [orders, setOrders] = useState<KdsOrder[]>([]);
   const [stations, setStations] = useState<KdsStationInfo[]>([]);
   const [summary, setSummary] = useState<KdsSummary | null>(null);
@@ -103,20 +120,14 @@ export default function KDSPage() {
     if (!session?.branchId) return;
     try {
       setIsLoading(true);
-      const res = await fetch(`${API_URL}/api/kds/orders?branchId=${session.branchId}${activeStationId ? `&stationId=${activeStationId}` : ''}`, {
-        headers: {
-          'Authorization': `Bearer ${getToken()}`
-        }
-      });
-      if (res.ok) {
-        const data = await res.json();
-        // POS KDS only shows pending and cooking orders, not ready orders
-        setOrders(data.orders.filter((o: any) => o.status !== 'READY' && o.status !== 'COMPLETED'));
-        setStations(data.stations);
-        setSummary(data.summary);
-      } else {
-        console.error('Failed to fetch KDS data', await res.text());
-      }
+      const result = await cachedRead<any>(`/api/kds/orders?branchId=${session.branchId}${activeStationId ? `&stationId=${activeStationId}` : ''}`);
+      const data = result.data;
+      const ready = await kitchenReadyOperations();
+      const hidden = new Set(ready.filter(op => op.state !== 'rejected').map(op => op.orderId));
+      setOrders((data.orders || []).filter((o: any) => o.status !== 'READY' && o.status !== 'COMPLETED' && !hidden.has(o.id)));
+      setStations(data.stations || []);
+      setSummary(data.summary);
+      setOfflineSnapshot(result.offline);
     } catch (error) {
       console.error(error);
     } finally {
@@ -191,7 +202,7 @@ export default function KDSPage() {
   };
 
   return (
-    <div className={`flex flex-col h-screen select-none font-body-md text-[#0F172A] bg-[#F8FAFC] overflow-hidden font-size-${settings.fontSize}`}>
+    <div className={`flex flex-col h-dvh select-none font-body-md text-ink bg-canvas overflow-hidden font-size-${settings.fontSize}`}>
       <style dangerouslySetInnerHTML={{ __html: `
         .pulse-green { animation: pulseGreen 1.5s infinite; }
         @keyframes pulseGreen { 0% { opacity: 0.4; } 50% { opacity: 1; } 100% { opacity: 0.4; } }
@@ -206,61 +217,67 @@ export default function KDSPage() {
         .font-size-large { --kds-font-base: 16px; --kds-font-lg: 20px; --kds-font-xl: 24px; }
       `}} />
 
-      {/* Top Bar (72px) */}
-      <header className="flex items-center justify-between whitespace-nowrap border-b border-[#E2E8F0] bg-white px-6 py-3 shrink-0 h-[72px] relative z-10 shadow-sm">
-        
+      {offlineSnapshot && <p role="status" className="shrink-0 bg-warn/10 border-b border-warn/25 p-3 text-sm text-ink">Offline · Saved kitchen tickets only. New orders from other terminals arrive when the connection returns.</p>}
+      {/* Top Bar (72px) — same min-w-[280px]/min-w-[300px] overflow this
+          shares with POSTopBar.tsx, fixed the same way: no width floors,
+          secondary text hidden below sm, safe-area gutter added above
+          without changing the 72px content height. */}
+      <div className="shrink-0 relative z-10 pt-safe">
+      <header className="flex items-center justify-between whitespace-nowrap border-b border-line bg-white px-3 sm:px-6 py-3 h-[72px] shadow-sm">
+
         {/* Left Slot: Logo & Titles */}
-        <div className="flex items-center gap-3.5 text-[#0F172A] min-w-[280px]">
-          <DineizLogo 
-            size="md" 
+        <div className="flex items-center gap-2 sm:gap-3.5 text-ink min-w-0 shrink-0">
+          <DineizLogo
+            size="md"
             variant="light"
-            showBadge={true} 
+            showBadge={true}
             badgeText="KDS"
           />
 
-          <div className="flex items-center gap-3 pl-2 border-l border-[#E2E8F0]">
-            <div>
-              <h2 className="clash-display text-lg font-bold leading-tight tracking-[-0.015em] text-[#0F172A]">Kitchen Display</h2>
-              <div className="text-[10px] text-[#64748B] uppercase tracking-widest leading-none font-semibold">
+          <div className="hidden sm:flex items-center gap-3 pl-2 border-l border-line min-w-0">
+            <div className="min-w-0">
+              <h2 className="clash-display text-lg font-bold leading-tight tracking-[-0.015em] text-ink truncate">Kitchen Display</h2>
+              <div className="text-[10px] text-ink-3 uppercase tracking-widest leading-none font-semibold truncate">
                 {isMounted ? (session?.branchName || 'Branch') : 'Branch'}
               </div>
             </div>
           </div>
         </div>
-        
-        <div className="absolute left-1/2 -translate-x-1/2 flex items-center justify-center">
+
+        <div className="hidden sm:flex items-center justify-center px-2 min-w-0">
           <Clock />
         </div>
 
-        <div className="flex items-center justify-end gap-4 min-w-[300px]">
-          <div className="flex items-center gap-2 bg-emerald-50 px-2.5 py-1 rounded-full border border-emerald-200">
-            <span className="w-2 h-2 bg-emerald-500 rounded-full pulse-green"></span>
-            <span className="text-[10px] font-bold uppercase tracking-wider text-emerald-700">Live</span>
+        <div className="flex items-center justify-end gap-1.5 sm:gap-4 min-w-0 shrink-0">
+          <div className="hidden md:flex items-center gap-2 bg-ok/10 px-2.5 py-1 rounded-full border border-ok/25 shrink-0">
+            <span className="w-2 h-2 bg-ok rounded-full pulse-green"></span>
+            <span className="text-[10px] font-bold uppercase tracking-wider text-ok">Live</span>
           </div>
 
-          <div className="w-[1px] h-6 bg-[#CBD5E1] mx-2"></div>
+          <div className="w-[1px] h-6 bg-hover mx-1 sm:mx-2 shrink-0 hidden sm:block"></div>
 
-          <button onClick={fetchDashboard} className="w-10 h-10 flex items-center justify-center rounded-lg hover:bg-[#F1F5F9] transition-colors border border-transparent hover:border-[#CBD5E1]">
-            <RefreshCw size={20} className="text-[#475569]" />
+          <button aria-label="Refresh kitchen" onClick={fetchDashboard} className="w-11 h-11 flex items-center justify-center rounded-lg hover:bg-sunken transition-colors border border-transparent hover:border-line-strong shrink-0">
+            <RefreshCw size={20} className="text-ink-2" />
           </button>
-          <button onClick={() => setShowSettings(true)} className="w-10 h-10 flex items-center justify-center rounded-lg hover:bg-[#F1F5F9] transition-colors border border-transparent hover:border-[#CBD5E1]">
-            <Settings size={20} className="text-[#475569]" />
+          <button aria-label="Kitchen settings" onClick={() => setShowSettings(true)} className="w-11 h-11 flex items-center justify-center rounded-lg hover:bg-sunken transition-colors border border-transparent hover:border-line-strong shrink-0">
+            <Settings size={20} className="text-ink-2" />
           </button>
-          <button onClick={handleLogout} className="flex items-center gap-2 px-3 py-1.5 rounded-lg hover:bg-red-50 text-red-600 transition-colors border border-transparent hover:border-red-200">
+          <button aria-label="Log out" onClick={handleLogout} className="flex items-center gap-2 px-2.5 sm:px-3 h-11 rounded-lg hover:bg-danger/10 text-danger transition-colors border border-transparent hover:border-danger/25 shrink-0">
             <LogOut size={16} />
-            <span className="text-[14px] font-medium">Log Out</span>
+            <span className="hidden md:inline text-[14px] font-medium">Log Out</span>
           </button>
         </div>
       </header>
+      </div>
 
       {/* Station Filter Tabs */}
-      <div className="h-[48px] bg-white border-b border-[#E2E8F0] flex items-center px-2 overflow-x-auto no-scrollbar shrink-0">
+      <div className="h-[48px] bg-white border-b border-line flex items-center px-2 overflow-x-auto no-scrollbar shrink-0">
         <button
           onClick={() => setActiveStationId(null)}
           className={`px-4 h-full flex items-center gap-2 border-b-2 transition-colors shrink-0 ${
             activeStationId === null
-              ? 'border-[var(--pos-primary,#3B82F6)] text-[var(--pos-primary,#3B82F6)] font-semibold'
-              : 'border-transparent text-[#64748B] hover:text-[#0F172A]'
+              ? 'border-brand text-brand font-semibold'
+              : 'border-transparent text-ink-3 hover:text-ink'
           }`}
         >
           All Orders
@@ -271,26 +288,30 @@ export default function KDSPage() {
             onClick={() => setActiveStationId(st.id)}
             className={`px-4 h-full flex items-center gap-2 border-b-2 transition-colors shrink-0 ${
               activeStationId === st.id
-                ? 'border-[var(--pos-primary,#3B82F6)] text-[var(--pos-primary,#3B82F6)] font-semibold'
-                : 'border-transparent text-[#64748B] hover:text-[#0F172A]'
+                ? 'border-brand text-brand font-semibold'
+                : 'border-transparent text-ink-3 hover:text-ink'
             }`}
           >
             {st.name}
             {st.orderCount > 0 && (
-              <span className="bg-[#E2E8F0] text-[#64748B] px-2 py-0.5 rounded-full text-[12px] font-medium">{st.orderCount}</span>
+              <span className="bg-hover text-ink-3 px-2 py-0.5 rounded-full text-[12px] font-medium">{st.orderCount}</span>
             )}
           </button>
         ))}
       </div>
 
       {/* Order Cards Grid */}
-      <main className="flex-1 overflow-y-auto p-4 bg-[#F8FAFC]">
+      <main className="flex-1 overflow-y-auto p-4 bg-canvas">
         {isLoading ? (
-          <div className="h-full flex items-center justify-center text-[#64748B]">Loading...</div>
+          <div className="h-full flex items-center justify-center text-ink-3">Loading...</div>
         ) : orders.length === 0 ? (
-          <div className="h-full flex items-center justify-center text-[#64748B]">No active orders</div>
+          <div className="h-full flex flex-col items-center justify-center text-center">
+            <ServiceIllustration kind="kitchen" className="w-40 h-32 mb-3" />
+            <p className="text-[16px] font-semibold text-ink">Kitchen is clear</p>
+            <p className="text-[14px] text-ink-3 mt-1">New orders appear here the moment they're sent.</p>
+          </div>
         ) : (
-          <div className="grid grid-cols-2 md:grid-cols-3 gap-4 auto-rows-max">
+          <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-3 gap-4 auto-rows-max">
             {orders.map(order => (
               <OrderCard 
                 key={order.id} 
@@ -309,8 +330,8 @@ export default function KDSPage() {
       </main>
 
       {/* Bottom Status Bar */}
-      <footer className="h-[32px] bg-white border-t border-[#E2E8F0] flex items-center justify-between px-4 shrink-0 text-[12px] text-[#64748B]">
-        <div className="flex gap-4">
+      <footer className="min-h-11 bg-white border-t border-line flex flex-wrap gap-2 items-center justify-between px-4 py-2 shrink-0 text-[12px] text-ink-3">
+        <div className="flex flex-wrap gap-x-4 gap-y-1">
           <span>Queue: {summary?.inQueue || 0}</span>
           <span>In Progress: {summary?.inProgress || 0}</span>
           <span>Completed Today: {summary?.completedToday || 0}</span>
@@ -319,13 +340,13 @@ export default function KDSPage() {
         <div className="flex items-center gap-1.5">
           {isConnected ? (
             <>
-              <span className="w-2 h-2 rounded-full bg-green-500"></span>
-              <span className="text-green-500">Online</span>
+              <span className="w-2 h-2 rounded-full bg-ok"></span>
+              <span className="text-ok">Online</span>
             </>
           ) : (
             <>
-              <span className="w-2 h-2 rounded-full bg-red-500"></span>
-              <span className="text-red-500">Offline</span>
+              <span className="w-2 h-2 rounded-full bg-danger"></span>
+              <span className="text-danger">Offline</span>
             </>
           )}
         </div>
@@ -333,58 +354,57 @@ export default function KDSPage() {
 
       {/* Settings Modal */}
       {showSettings && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#0F172A]/40 backdrop-blur-sm">
-          <div className="bg-white border border-[#E2E8F0] rounded-xl w-[400px] p-6 shadow-2xl">
+<Modal isOpen onClose={() => setShowSettings(false)} label="Kitchen settings" className="max-w-[420px] p-5 overflow-y-auto">
             <div className="flex justify-between items-center mb-6">
-              <h2 className="text-[20px] font-semibold text-[#0F172A]">KDS Settings</h2>
-              <button onClick={() => setShowSettings(false)} className="text-[#64748B] hover:text-[#0F172A]">
+              <h2 className="text-[20px] font-semibold text-ink">KDS Settings</h2>
+              <button aria-label="Close kitchen settings" onClick={() => setShowSettings(false)} className="w-11 h-11 grid place-items-center text-ink-3 hover:text-ink">
                 <X size={24} />
               </button>
             </div>
             
             <div className="space-y-6">
               <div className="flex items-center justify-between">
-                <span className="text-[#475569] font-medium">Sound Alerts</span>
+                <span className="text-ink-2 font-medium">Sound Alerts</span>
                 <button 
                   onClick={() => saveSettings({...settings, soundAlerts: !settings.soundAlerts})}
-                  className={`w-12 h-6 rounded-full transition-colors relative ${settings.soundAlerts ? 'bg-green-500' : 'bg-[#CBD5E1]'}`}
+                  className={`w-12 h-6 rounded-full transition-colors relative ${settings.soundAlerts ? 'bg-ok' : 'bg-hover'}`}
                 >
                   <div className={`absolute top-1 left-1 w-4 h-4 bg-white rounded-full transition-transform ${settings.soundAlerts ? 'translate-x-6' : ''}`} />
                 </button>
               </div>
 
               <div className="flex items-center justify-between">
-                <span className="text-[#475569] font-medium">Auto-Scroll to New</span>
+                <span className="text-ink-2 font-medium">Auto-Scroll to New</span>
                 <button 
                   onClick={() => saveSettings({...settings, autoScroll: !settings.autoScroll})}
-                  className={`w-12 h-6 rounded-full transition-colors relative ${settings.autoScroll ? 'bg-green-500' : 'bg-[#CBD5E1]'}`}
+                  className={`w-12 h-6 rounded-full transition-colors relative ${settings.autoScroll ? 'bg-ok' : 'bg-hover'}`}
                 >
                   <div className={`absolute top-1 left-1 w-4 h-4 bg-white rounded-full transition-transform ${settings.autoScroll ? 'translate-x-6' : ''}`} />
                 </button>
               </div>
 
               <div>
-                <label className="text-[#475569] font-medium block mb-2">Rush Threshold (minutes)</label>
+                <label className="text-ink-2 font-medium block mb-2">Rush Threshold (minutes)</label>
                 <input 
                   type="number" 
                   value={settings.rushThreshold}
                   onChange={(e) => saveSettings({...settings, rushThreshold: parseInt(e.target.value) || 15})}
-                  className="w-full bg-[#F8FAFC] border border-[#CBD5E1] rounded-lg px-3 py-2 text-[#0F172A] outline-none focus:border-[var(--pos-primary,#3B82F6)]"
+                  className="w-full bg-canvas border border-line-strong rounded-lg px-3 py-2 text-ink outline-none focus:border-brand"
                   min={1}
                 />
               </div>
 
               <div>
-                <label className="text-[#475569] font-medium block mb-2">Font Size</label>
+                <label className="text-ink-2 font-medium block mb-2">Font Size</label>
                 <div className="flex gap-2">
                   {['small', 'medium', 'large'].map(sz => (
                      <button 
                        key={sz}
                        onClick={() => saveSettings({...settings, fontSize: sz as any})}
-                       className={`flex-1 py-1.5 rounded-lg border capitalize transition-colors ${
+                       className={`flex-1 min-h-11 rounded-lg border capitalize transition-colors ${
                          settings.fontSize === sz 
-                           ? 'border-[var(--pos-primary,#3B82F6)] bg-[var(--pos-primary,#3B82F6)]/10 text-[var(--pos-primary,#3B82F6)]' 
-                           : 'border-[#CBD5E1] text-[#64748B] hover:border-[#94A3B8]'
+                           ? 'border-brand bg-brand/10 text-brand' 
+                           : 'border-line-strong text-ink-3 hover:border-ink-4'
                        }`}
                      >
                        {sz}
@@ -393,8 +413,7 @@ export default function KDSPage() {
                 </div>
               </div>
             </div>
-          </div>
-        </div>
+        </Modal>
       )}
     </div>
   );
@@ -448,6 +467,7 @@ function OrderCard({ order, rushThreshold, onReady, onReadyFailed }: { order: Kd
   const [toggledItems, setToggledItems] = useState<Record<string, boolean>>({});
   const [elapsedSecs, setElapsedSecs] = useState(0);
   const [isReprinting, setIsReprinting] = useState(false);
+  const [isMarkingReady, setIsMarkingReady] = useState(false);
 
   const handleReprintKOT = async () => {
     setIsReprinting(true);
@@ -484,7 +504,7 @@ function OrderCard({ order, rushThreshold, onReady, onReadyFailed }: { order: Kd
   useEffect(() => {
     const calcTime = () => {
       const diffMs = Date.now() - new Date(order.createdAt).getTime();
-      setElapsedSecs(Math.floor(diffMs / 1000));
+      setElapsedSecs(Math.max(0, Math.floor(diffMs / 1000)));
     };
     calcTime();
     const int = setInterval(calcTime, 1000);
@@ -498,43 +518,35 @@ function OrderCard({ order, rushThreshold, onReady, onReadyFailed }: { order: Kd
     timeStr = `${Math.floor(elapsedMin / 60)}h ${elapsedMin % 60}m`;
   }
 
-  const handleMarkReady = () => {
-    // Remove it from the board immediately — no artificial delay. The PATCH
-    // fires in the background and never gates this; a slide-out animation
-    // isn't worth trading away instant removal for.
-    toast.success(`Order #${order.orderNumber} bumped`);
-    onReady(order.id);
-
-    fetch(`${API_URL}/api/kds/orders/${order.id}/bump`, {
-      method: 'PATCH',
-      // credentials:'include' alone was the bug — the POS sets no session
-      // cookie, so this call carried no auth at all and likely 401'd.
-      headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${getToken()}` },
-      body: JSON.stringify({}),
-      credentials: 'include',
-    }).then((res) => {
-      if (!res.ok) throw new Error('Failed to bump order');
-    }).catch(() => {
-      toast.error(`Order #${order.orderNumber} failed to bump — restored`);
-      onReadyFailed(order);
-    });
+  const handleMarkReady = async () => {
+    if (isMarkingReady) return;
+    setIsMarkingReady(true);
+    try {
+      await recordKitchenReady(order.id);
+      toast.success(`Order #${order.orderNumber} marked ready on this device`);
+      onReady(order.id);
+    } catch {
+      toast.error('Could not save this change. The order has been kept on screen.');
+    } finally {
+      setIsMarkingReady(false);
+    }
   };
 
-  let typeBadgeColor = 'border-blue-500 text-blue-400 bg-blue-500/10';
-  if (order.type === 'TAKEAWAY') typeBadgeColor = 'border-purple-500 text-purple-400 bg-purple-500/10';
-  if (order.type === 'DELIVERY') typeBadgeColor = 'border-orange-500 text-orange-400 bg-orange-500/10';
+  let typeBadgeColor = 'border-info text-info bg-info/10';
+  if (order.type === 'TAKEAWAY') typeBadgeColor = 'border-brand text-brand-strong bg-brand/10';
+  if (order.type === 'DELIVERY') typeBadgeColor = 'border-special text-special bg-special/10';
 
-  let headerBg = 'bg-[#eab308]';
-  let headerText = 'text-black';
+  let headerBg = 'bg-surface';
+  let headerText = 'text-ink';
   if (elapsedMin >= rushThreshold) {
-    headerBg = 'bg-red-500 pulse-red';
-    headerText = 'text-white';
+    headerBg = 'bg-danger/10';
+    headerText = 'text-danger';
   } else if (elapsedMin >= 10) {
-    headerBg = 'bg-amber-500';
+    headerBg = 'bg-warn/10';
   }
 
   return (
-    <article className="bg-white rounded-xl shadow-md border border-[#E2E8F0] flex flex-col h-[340px] overflow-hidden">
+    <article className="bg-white rounded-xl border border-line flex flex-col h-[340px] overflow-hidden">
       {/* Header */}
       <div className={`${headerBg} ${headerText} p-3 flex justify-between items-center transition-colors duration-500 shrink-0`}>
         <div className="flex items-baseline gap-2">
@@ -542,18 +554,16 @@ function OrderCard({ order, rushThreshold, onReady, onReadyFailed }: { order: Kd
           {order.takeawayToken && <span className="text-[14px] font-medium opacity-80">#{order.takeawayToken}</span>}
         </div>
         <div className="flex items-center gap-1.5 bg-black/20 px-2.5 py-1 rounded-full text-[14px] font-bold shadow-sm">
-          <span className="material-symbols-outlined text-[16px]">schedule</span>
+          <ClockIcon className="w-[16px] h-[16px]" />
           <span>{timeStr}</span>
         </div>
       </div>
       
       <div className="p-3 flex flex-col flex-1 overflow-hidden">
         <div className="flex justify-between items-center mb-3 shrink-0">
-          <span className={`px-2 py-0.5 rounded border text-[10px] font-bold tracking-widest uppercase ${typeBadgeColor}`}>
-            {order.type.replace('-', ' ')}
-          </span>
-          <div className="flex items-center gap-1.5 text-[#eab308] text-[12px] font-bold">
-            <span className="material-symbols-outlined text-[16px]">restaurant_menu</span>
+<OrderTypeBadge type={order.type} />
+          <div className="flex items-center gap-1.5 text-warn text-[12px] font-bold">
+            <UtensilsCrossed className="w-[16px] h-[16px]" />
             <span>Cooking</span>
           </div>
         </div>
@@ -566,23 +576,23 @@ function OrderCard({ order, rushThreshold, onReady, onReadyFailed }: { order: Kd
             return (
               <div 
                 key={oi.id} 
-                className={`bg-[#F8FAFC] rounded-md p-2 flex items-start gap-2.5 cursor-pointer transition-all border border-transparent hover:border-[#E2E8F0] ${checked ? 'opacity-50' : ''}`} 
+                className={`bg-canvas rounded-md p-2 flex items-start gap-2.5 cursor-pointer transition-all border border-transparent hover:border-line ${checked ? 'opacity-50' : ''}`} 
                 onClick={() => toggleItem(oi.id)}
               >
-                <div className={`text-[#0F172A] font-bold text-[14px] w-7 h-7 rounded flex items-center justify-center shrink-0 shadow-sm transition-colors ${checked ? 'bg-[#E2E8F0] border-transparent' : 'bg-white border border-[#E2E8F0]'}`}>
+                <div className={`text-ink font-bold text-[14px] w-7 h-7 rounded flex items-center justify-center shrink-0 shadow-sm transition-colors ${checked ? 'bg-hover border-transparent' : 'bg-white border border-line'}`}>
                   {oi.quantity}
                 </div>
                 <div className="flex-1 pt-0.5">
-                  <p className={`text-[14px] font-medium leading-tight transition-colors ${checked ? 'line-through text-[#64748B]' : 'text-[#0F172A]'}`}>
+                  <p className={`text-[14px] font-medium leading-tight transition-colors ${checked ? 'line-through text-ink-3' : 'text-ink'}`}>
                     {oi.name}
                   </p>
                   {(oi.variation || (oi.addons && oi.addons.length > 0)) && (
-                    <p className={`text-[11px] italic mt-0.5 transition-colors ${checked ? 'line-through text-[#94A3B8]' : 'text-[#64748B]'}`}>
+                    <p className={`text-[11px] italic mt-0.5 transition-colors ${checked ? 'line-through text-ink-4' : 'text-ink-3'}`}>
                       {[oi.variation, ...(oi.addons || [])].filter(Boolean).join(', ')}
                     </p>
                   )}
                 </div>
-                <div className={`mt-0.5 flex-shrink-0 flex items-center justify-center w-5 h-5 rounded-full border-2 transition-colors ${checked ? 'border-green-500 bg-green-500 text-white' : 'border-[#CBD5E1] bg-white'}`}>
+                <div className={`mt-0.5 flex-shrink-0 flex items-center justify-center w-5 h-5 rounded-full border-2 transition-colors ${checked ? 'border-ok bg-ok text-white' : 'border-line-strong bg-white'}`}>
                   {checked && <Check size={12} strokeWidth={3} />}
                 </div>
               </div>
@@ -595,21 +605,22 @@ function OrderCard({ order, rushThreshold, onReady, onReadyFailed }: { order: Kd
       </div>
 
       {/* Footer Buttons */}
-      <div className="p-3 bg-[#F8FAFC] flex flex-row gap-2 shrink-0 border-t border-[#E2E8F0]">
+      <div className="p-3 bg-canvas flex flex-row gap-2 shrink-0 border-t border-line">
         <button
           onClick={handleReprintKOT}
           disabled={isReprinting}
-          className="flex-[0.8] py-2 rounded-md border border-[#CBD5E1] text-[#475569] text-[13px] font-semibold flex justify-center items-center gap-1.5 hover:bg-[#F1F5F9] transition-colors disabled:opacity-50"
+          className="flex-[0.8] h-11 rounded-md border border-line-strong text-ink-2 text-[13px] font-semibold flex justify-center items-center gap-1.5 hover:bg-sunken transition-colors disabled:opacity-50"
         >
-          <span className="material-symbols-outlined text-[16px]">{isReprinting ? 'hourglass_top' : 'print'}</span>
+          {isReprinting ? <Loader2 className="animate-spin w-[16px] h-[16px]" /> : <Printer className="w-[16px] h-[16px]" />}
           KOT
         </button>
         <button
           onClick={handleMarkReady}
-          className="flex-[1.2] py-2 rounded-md bg-[#10b981] hover:bg-[#059669] text-white text-[13px] font-bold flex justify-center items-center gap-1.5 shadow-sm transition-colors"
+          disabled={isMarkingReady}
+          className="flex-[1.2] h-11 rounded-md bg-ok hover:bg-ok text-white text-[13px] font-bold flex justify-center items-center gap-1.5 shadow-sm transition-colors disabled:opacity-60"
         >
-          <span className="material-symbols-outlined text-[16px]">check_circle</span>
-          Bump
+          {isMarkingReady ? <Loader2 className="w-[16px] h-[16px] animate-spin" /> : <CheckCircle2 className="w-[16px] h-[16px]" />}
+          Mark ready
         </button>
       </div>
     </article>

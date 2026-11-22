@@ -4,6 +4,8 @@ import { v4 as uuidv4 } from 'uuid';
 import { getDB } from './db';
 import { TAX_RATE as DEFAULT_TAX_RATE } from './constants';
 import { getPosSession } from './pos-session';
+import { API_URL } from '@/lib/api';
+import { computeTotals, resolveTaxConfig, type Totals } from './pricing';
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -91,8 +93,16 @@ interface CartStore {
   paymentOrderId: string | null;
   customerId: string | null;
   customerName: string | null;
+  // Waiter chosen BEFORE the order exists. A dine-in order is usually taken by
+  // one person and rung up by another, so the cashier needs to say whose table
+  // it is while punching — commands.assignWaiter can only run once there is an
+  // order to attach it to, so the choice is parked here and applied at creation.
+  waiterId: string | null;
+  waiterName: string | null;
+  waiterColor: string | null;
   setCustomerId: (id: string | null) => void;
   setCustomer: (customer: { id: string; name: string } | null) => void;
+  setWaiter: (waiter: { id: string; name: string; color?: string | null } | null) => void;
   isEditing: boolean;
   existingOrderData: any | null;
   setExistingOrderData: (data: any | null) => void;
@@ -100,11 +110,11 @@ interface CartStore {
   setExistingItems: (items: any[]) => void;
 
   addItem: (item: Omit<CartItem, 'quantity' | 'subtotal'>) => void;
-  removeItem: (itemId: string, variationId?: string) => void;
-  incrementItem: (itemId: string, variationId?: string) => void;
-  decrementItem: (itemId: string, variationId?: string) => void;
-  setQuantity: (itemId: string, quantity: number, variationId?: string) => void;
-  updateItemNotes: (itemId: string, notes: string, variationId?: string) => void;
+  removeItem: (itemId: string, variationId?: string, lineKey?: string) => void;
+  incrementItem: (itemId: string, variationId?: string, lineKey?: string) => void;
+  decrementItem: (itemId: string, variationId?: string, lineKey?: string) => void;
+  setQuantity: (itemId: string, quantity: number, variationId?: string, lineKey?: string) => void;
+  updateItemNotes: (itemId: string, notes: string, variationId?: string, lineKey?: string) => void;
   clearCart: () => void;
   setOrderType: (type: CartStore['orderType']) => void;
   setOrderContext: (context: { tableId?: string | null, tableLabel?: string | null, orderId?: string | null, isEditing?: boolean }) => void;
@@ -120,6 +130,9 @@ interface CartStore {
   subtotal: () => number;
   discountAmount: () => number;
   taxAmount: (paymentMethod?: string) => number;
+  serviceChargeAmount: (paymentMethod?: string) => number;
+  /** Full breakdown for the live cart — the source every figure above reads. */
+  totalsFor: (paymentMethod?: string) => Totals;
   cashTaxAmount: () => number;
   cardTaxAmount: () => number;
   cashTotal: () => number;
@@ -129,6 +142,8 @@ interface CartStore {
 
   // Combined totals (existing + new)
   combinedSubtotal: () => number;
+  combinedTotalsFor: (paymentMethod?: string) => Totals;
+  combinedServiceCharge: (paymentMethod?: string) => number;
   combinedTaxAmount: (paymentMethod?: string) => number;
   combinedTotal: (paymentMethod?: string) => number;
   combinedDiscountAmount: () => number;
@@ -142,11 +157,17 @@ interface CartStore {
 
 // ─── Helper ───────────────────────────────────────────────────────────────────
 
-const API_URL = process.env.NEXT_PUBLIC_API_URL ?? 'http://localhost:3001';
 
-/** Generates a unique cart key per item+variation combo */
-const cartKey = (itemId: string, variationId?: string) =>
-  `${itemId}-${variationId ?? 'base'}`;
+/** Configuration identity, independent of quantity and modifier-selection order.
+ * Keep plain and extra-topped portions separate, including their prices.
+ * Derived keys also work for older held/draft carts without migrating storage.
+ */
+export const cartItemKey = (item: Pick<CartItem, 'itemId' | 'selectedVariation' | 'selectedAddOns' | 'unitPrice'>) =>
+  JSON.stringify([item.itemId, item.selectedVariation?.id ?? null, item.unitPrice,
+    (item.selectedAddOns ?? []).map(addOn => [addOn.id, addOn.price]).sort((a, b) => String(a[0]).localeCompare(String(b[0])))]);
+
+const matchesCartItem = (item: CartItem, itemId: string, variationId?: string, lineKey?: string) =>
+  lineKey ? cartItemKey(item) === lineKey : item.itemId === itemId && item.selectedVariation?.id === variationId;
 
 // ─── Zustand Store ────────────────────────────────────────────────────────────
 
@@ -235,8 +256,12 @@ export const useCartStore = create<CartStore>()(
         paymentOrderId: null,
         customerId: null,
         customerName: null,
+        waiterId: null,
+        waiterName: null,
+        waiterColor: null,
         setCustomerId: (id) => set({ customerId: id }),
         setCustomer: (customer) => set({ customerId: customer?.id ?? null, customerName: customer?.name ?? null }, false, 'setCustomer'),
+        setWaiter: (waiter) => set({ waiterId: waiter?.id ?? null, waiterName: waiter?.name ?? null, waiterColor: waiter?.color ?? null }, false, 'setWaiter'),
         isEditing: false,
         existingOrderData: null,
         existingItems: [],
@@ -246,16 +271,16 @@ export const useCartStore = create<CartStore>()(
         addItem: (incoming) =>
           set(
             (s) => {
-              const key = cartKey(incoming.itemId, incoming.selectedVariation?.id);
+              const key = cartItemKey(incoming);
               const exists = s.cart.find(
-                (c) => cartKey(c.itemId, c.selectedVariation?.id) === key
+                (c) => cartItemKey(c) === key
               );
 
               if (exists) {
                 // Increment existing line
                 return {
                   cart: s.cart.map((c) =>
-                    cartKey(c.itemId, c.selectedVariation?.id) === key
+                    cartItemKey(c) === key
                       ? {
                         ...c,
                         quantity: c.quantity + 1,
@@ -278,22 +303,22 @@ export const useCartStore = create<CartStore>()(
             'addItem'
           ),
 
-        removeItem: (itemId, variationId) =>
+        removeItem: (itemId, variationId, lineKey) =>
           set(
             (s) => ({
               cart: s.cart.filter(
-                (c) => cartKey(c.itemId, c.selectedVariation?.id) !== cartKey(itemId, variationId)
+                (c) => !matchesCartItem(c, itemId, variationId, lineKey)
               ),
             }),
             false,
             'removeItem'
           ),
 
-        incrementItem: (itemId, variationId) =>
+        incrementItem: (itemId, variationId, lineKey) =>
           set(
             (s) => ({
               cart: s.cart.map((c) =>
-                cartKey(c.itemId, c.selectedVariation?.id) === cartKey(itemId, variationId)
+                matchesCartItem(c, itemId, variationId, lineKey)
                   ? {
                     ...c,
                     quantity: c.quantity + 1,
@@ -306,12 +331,12 @@ export const useCartStore = create<CartStore>()(
             'incrementItem'
           ),
 
-        decrementItem: (itemId, variationId) =>
+        decrementItem: (itemId, variationId, lineKey) =>
           set(
             (s) => ({
               cart: s.cart
                 .map((c) =>
-                  cartKey(c.itemId, c.selectedVariation?.id) === cartKey(itemId, variationId)
+                  matchesCartItem(c, itemId, variationId, lineKey)
                     ? {
                       ...c,
                       quantity: c.quantity - 1,
@@ -325,19 +350,19 @@ export const useCartStore = create<CartStore>()(
             'decrementItem'
           ),
 
-        setQuantity: (itemId, quantity, variationId) =>
+        setQuantity: (itemId, quantity, variationId, lineKey) =>
           set(
             (s) => {
               if (quantity <= 0) {
                 return {
                   cart: s.cart.filter(
-                    (c) => cartKey(c.itemId, c.selectedVariation?.id) !== cartKey(itemId, variationId)
+                    (c) => !matchesCartItem(c, itemId, variationId, lineKey)
                   ),
                 };
               }
               return {
                 cart: s.cart.map((c) =>
-                  cartKey(c.itemId, c.selectedVariation?.id) === cartKey(itemId, variationId)
+                  matchesCartItem(c, itemId, variationId, lineKey)
                     ? { ...c, quantity, subtotal: quantity * c.unitPrice }
                     : c
                 ),
@@ -347,11 +372,11 @@ export const useCartStore = create<CartStore>()(
             'setQuantity'
           ),
 
-        updateItemNotes: (itemId, notes, variationId) =>
+        updateItemNotes: (itemId, notes, variationId, lineKey) =>
           set(
             (s) => ({
               cart: s.cart.map((c) =>
-                cartKey(c.itemId, c.selectedVariation?.id) === cartKey(itemId, variationId)
+                matchesCartItem(c, itemId, variationId, lineKey)
                   ? { ...c, notes }
                   : c
               ),
@@ -361,7 +386,7 @@ export const useCartStore = create<CartStore>()(
           ),
 
         clearCart: () =>
-          set({ cart: [], orderNotes: '', discount: null, autoDeals: { promoCode: null, lastValidatedAt: null, isValidating: false, applied: [], eligible: [] }, selectedTableId: null, selectedTableLabel: null, paymentOrderId: null, isEditing: false, existingOrderData: null, existingItems: [], orderType: null, cartSessionId: uuidv4(), sourceOrderId: null, customerId: null, customerName: null }, false, 'clearCart'),
+          set({ cart: [], orderNotes: '', discount: null, autoDeals: { promoCode: null, lastValidatedAt: null, isValidating: false, applied: [], eligible: [] }, selectedTableId: null, selectedTableLabel: null, paymentOrderId: null, isEditing: false, existingOrderData: null, existingItems: [], orderType: null, cartSessionId: uuidv4(), sourceOrderId: null, customerId: null, customerName: null, waiterId: null, waiterName: null, waiterColor: null }, false, 'clearCart'),
         setOrderType: (type) => set({ orderType: type }, false, 'setOrderType'),
         setOrderContext: (ctx) => set((s) => ({
           selectedTableId: ctx.tableId !== undefined ? ctx.tableId : s.selectedTableId,
@@ -490,41 +515,27 @@ export const useCartStore = create<CartStore>()(
           return Math.min(d.value, sub); // never discount more than subtotal
         },
 
-        // Helpers for dual-tax
-        cashTaxAmount: () => {
-          if (get().session.cashTaxEnabled === false) return 0;
-          const taxable = get().subtotal() - get().discountAmount();
-          const rate = get().session.cashTaxRate ?? 0.05;
-          return Math.round(taxable * rate);
-        },
-        cardTaxAmount: () => {
-          if (get().session.cardTaxEnabled === false) return 0;
-          const taxable = get().subtotal() - get().discountAmount();
-          const rate = get().session.cardTaxRate ?? 0.17;
-          return Math.round(taxable * rate);
-        },
-        cashTotal: () => {
-          const taxable = get().subtotal() - get().discountAmount();
-          return taxable + get().cashTaxAmount();
-        },
-        cardTotal: () => {
-          const taxable = get().subtotal() - get().discountAmount();
-          return taxable + get().cardTaxAmount();
-        },
+        // Every figure below comes from lib/pricing.ts's computeTotals, so the
+        // cart, the event store, the outbox body and the receipt cannot
+        // disagree about what an order costs — which they used to, three
+        // different ways. See that file's header.
+        cashTaxAmount: () => get().totalsFor('CASH').taxAmount,
+        cardTaxAmount: () => get().totalsFor('CARD').taxAmount,
+        cashTotal: () => get().totalsFor('CASH').total,
+        cardTotal: () => get().totalsFor('CARD').total,
 
-        taxAmount: (paymentMethod?: string) => {
-          const method = paymentMethod ?? get().activePaymentMethod ?? 'CASH';
-          const CARD_METHODS = ['CARD', 'JAZZCASH', 'EASYPAISA', 'BANK_TRANSFER', 'ONLINE'];
-          const isCard = CARD_METHODS.includes(method.toUpperCase());
-          return isCard ? get().cardTaxAmount() : get().cashTaxAmount();
-        },
-        total: (paymentMethod?: string) => {
-          const method = paymentMethod ?? get().activePaymentMethod ?? 'CASH';
-          const sub = get().subtotal();
-          const disc = get().discountAmount();
-          const tax = get().taxAmount(method);
-          return sub - disc + tax;
-        },
+        serviceChargeAmount: (paymentMethod?: string) => get().totalsFor(paymentMethod).serviceCharge,
+        taxAmount: (paymentMethod?: string) => get().totalsFor(paymentMethod).taxAmount,
+        total: (paymentMethod?: string) => get().totalsFor(paymentMethod).total,
+
+        /** Full breakdown for the live cart under a given payment method. */
+        totalsFor: (paymentMethod?: string) =>
+          computeTotals({
+            subtotal: get().subtotal(),
+            discount: get().discountAmount(),
+            method: paymentMethod ?? get().activePaymentMethod ?? 'CASH',
+            config: resolveTaxConfig(get().session),
+          }),
         totalItems: () => get().cart.reduce((acc, c) => acc + c.quantity, 0),
 
         combinedItems: () => {
@@ -553,27 +564,26 @@ export const useCartStore = create<CartStore>()(
           const s = get();
           return (Number(s.existingOrderData?.discountAmount) || 0) + s.discountAmount();
         },
-        combinedTaxAmount: (paymentMethod?: string) => {
+        /**
+         * Breakdown for an existing order plus whatever is being added to it.
+         *
+         * The old `combinedTaxAmount` inlined its own rate lookup and — unlike
+         * its sibling `taxAmount` — never checked `cashTaxEnabled`/
+         * `cardTaxEnabled`, so a tenant with tax switched off was still charged
+         * on every add-items checkout.
+         */
+        combinedTotalsFor: (paymentMethod?: string) => {
           const s = get();
-          const method = paymentMethod ?? s.activePaymentMethod ?? 'CASH';
-          const CARD_METHODS = ['CARD', 'JAZZCASH', 'EASYPAISA', 'BANK_TRANSFER', 'ONLINE'];
-          const isCard = CARD_METHODS.includes(method.toUpperCase());
-          const rate = isCard ? (s.session.cardTaxRate ?? 0.17) : (s.session.cashTaxRate ?? 0.05);
-          
-          const combinedSub = s.combinedSubtotal();
-          // existingOrderData discount is already factored in, but if there's a new discount we might apply it.
-          // Actually, if we just recalculate tax on the whole (existing subtotal + new subtotal - existing discount - new discount):
-          const totalDisc = s.combinedDiscountAmount();
-          const taxable = combinedSub - totalDisc;
-          return Math.round(taxable * rate);
+          return computeTotals({
+            subtotal: s.combinedSubtotal(),
+            discount: s.combinedDiscountAmount(),
+            method: paymentMethod ?? s.activePaymentMethod ?? 'CASH',
+            config: resolveTaxConfig(s.session),
+          });
         },
-        combinedTotal: (paymentMethod?: string) => {
-          const s = get();
-          const combinedSub = s.combinedSubtotal();
-          const totalDisc = s.combinedDiscountAmount();
-          const tax = s.combinedTaxAmount(paymentMethod);
-          return combinedSub - totalDisc + tax;
-        },
+        combinedServiceCharge: (paymentMethod?: string) => get().combinedTotalsFor(paymentMethod).serviceCharge,
+        combinedTaxAmount: (paymentMethod?: string) => get().combinedTotalsFor(paymentMethod).taxAmount,
+        combinedTotal: (paymentMethod?: string) => get().combinedTotalsFor(paymentMethod).total,
 
         // Active payment method state
         activePaymentMethod: 'CASH',

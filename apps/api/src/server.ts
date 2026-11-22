@@ -22,7 +22,6 @@ import { notificationRoutes } from './routes/notifications/index';
 import { analyticsRoutes } from './routes/analytics/index';
 import { aiRoutes } from './routes/ai/index';
 import { searchSyncRoutes } from './routes/search-sync/index';
-import { crmRoutes } from './routes/crm/index';
 import { customerRoutes } from './routes/customers/customers.routes';
 import { loyaltyRoutes } from './routes/loyalty/loyalty.routes';
 import { rewardsRoutes } from './routes/rewards/index';
@@ -60,7 +59,7 @@ import { reconcileShiftAggregates } from './jobs/shiftAggregateReconcile';
 import { initAnomalyWorker } from './jobs/anomalyWorker';
 import { initReportsWorker } from './jobs/reportsWorker';
 import { startKeepAlive } from './jobs/keep-alive.job';
-import { anomalyQueue, reportsQueue, inventoryQueue } from './lib/queue';
+import { anomalyQueue, reportsQueue, inventoryQueue, customersQueue } from './lib/queue';
 import { sendManagerInviteEmail, sendPasswordResetEmail, sendAnomalyAlertEmail, sendScheduledReportEmail } from './lib/email.service';
 
 // Prevent transient network errors (like Redis ECONNRESET promise rejections) from crashing the server
@@ -118,6 +117,8 @@ async function build() {
       return cb(new Error(`CORS blocked for origin: ${origin}`), false);
     },
     credentials: true,
+    // The POS reads its sliding sign-in expiry from this (middleware/auth.ts).
+    exposedHeaders: ['X-Session-Expires-At'],
   });
 
   // Compress JSON responses (dashboard list/analytics payloads are the big
@@ -155,7 +156,6 @@ async function build() {
   await fastify.register(analyticsRoutes);
   await fastify.register(aiRoutes);
   await fastify.register(searchSyncRoutes);
-  await fastify.register(crmRoutes);
   await fastify.register(customerRoutes, { prefix: '/api/customers' });
   await fastify.register(loyaltyRoutes, { prefix: '/api/loyalty' });
   await fastify.register(rewardsRoutes);
@@ -256,10 +256,17 @@ async function build() {
       fastify.log.error('Health check: database unreachable — ' + e.message);
     }
 
+    // Bounded: Redis cannot fail this check, so a slow ping has no reason to
+    // hold the response. It used to add seconds whenever Redis was sluggish,
+    // which pushed the whole check past the POS probe's timeout and kept the
+    // breaker open against an API that was serving requests fine.
     let redisOk = false;
     try {
       const { redis } = await import('./lib/redis.js');
-      await redis.ping();
+      await Promise.race([
+        redis.ping(),
+        new Promise((_, reject) => setTimeout(() => reject(new Error('ping timed out after 500ms')), 500)),
+      ]);
       redisOk = true;
     } catch (e: any) {
       fastify.log.error('Health check: redis unreachable — ' + e.message);
@@ -356,6 +363,7 @@ async function start() {
       // Schedule repeatable jobs
       anomalyQueue.add('detectAnomalies', {}, { repeat: { pattern: '*/15 * * * *' } });
       inventoryQueue.add('checkExpiringIngredients', {}, { repeat: { pattern: '0 6 * * *' } });
+      customersQueue.add('recalculateSegments', {}, { repeat: { pattern: '0 4 * * *' } });
     }
     reportsQueue.add('runReportsJob', {}, { repeat: { pattern: '* * * * *' } });
 

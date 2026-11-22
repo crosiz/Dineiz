@@ -5,14 +5,32 @@ import { prisma } from '@dineiz/db';
 import { parseTableOverride } from '@dineiz/schemas';
 import { emitOrderUpdated, emitOrderCancelled, emitNewOrder } from '../../lib/socket';
 import {
-  applyOrderStatusSideEffects, createOrder, updateOrder, appendOrderItems,
+  applyOrderStatusSideEffects, createOrder, updateOrder, appendOrderItems, assignOrder,
 } from '../order/order.service';
 import { recomputeTableStatus, setTableOverride } from '../../lib/tableStatus';
 import { withIdempotency } from '../../lib/idempotency';
 import { upstash } from '../../lib/redis';
+import { buildPosBranding } from '../../lib/posBranding';
 import crypto from 'crypto';
 
 export const posRoutes: FastifyPluginAsyncZod = async (fastify) => {
+  // A terminal only ever learns branding/tax/Part-13 config two ways: the
+  // pin-login response, or a live tenant:branding_updated socket push. Both
+  // are missed entirely while the socket is disconnected (laptop sleep, wifi
+  // drop) — Socket.IO doesn't replay events to a reconnecting client — so
+  // whatever the admin changed during the outage silently never arrives.
+  // The POS calls this once on every socket reconnect to reconcile.
+  fastify.get('/api/pos/branding', {
+    preHandler: requireRole(['TENANT_ADMIN', 'BRANCH_MANAGER', 'CASHIER', 'WAITER', 'KITCHEN_STAFF']),
+  }, async (request, reply) => {
+    const tenantId = request.user!.tenantId!;
+    const branchId = request.user!.branchId as string | null;
+    if (!branchId) return reply.status(400).send({ error: 'No branch assigned' });
+
+    const branding = await buildPosBranding(tenantId, branchId);
+    return reply.send({ branding });
+  });
+
   fastify.get('/api/pos/stats', {
     schema: {
       querystring: z.object({ shiftId: z.string() })
@@ -381,7 +399,7 @@ export const posRoutes: FastifyPluginAsyncZod = async (fastify) => {
     opId: z.string(),
     kind: z.enum([
       'CREATE_ORDER', 'ADD_ITEMS', 'UPDATE_STATUS', 'COLLECT_PAYMENT',
-      'UPDATE_TABLE_STATUS', 'REQUEST_BILL', 'CLEAN_TABLE',
+      'UPDATE_TABLE_STATUS', 'REQUEST_BILL', 'CLEAN_TABLE', 'ASSIGN_WAITER',
     ]),
     aggregateId: z.string(),
     targetId: z.string().nullable().optional(),
@@ -419,6 +437,10 @@ export const posRoutes: FastifyPluginAsyncZod = async (fastify) => {
       const status = typeof e?.statusCode === 'number' ? e.statusCode
         : e?.code === 'P2002' ? 409
         : e?.code === 'P2025' ? 404
+        // Data Prisma can't store (an unknown enum value, a wrong type) is
+        // the same on every retry: permanent, so the terminal flags it for a
+        // manager instead of retrying it forever.
+        : e?.name === 'PrismaClientValidationError' ? 400
         : 500;
       const permanent = status >= 400 && status < 500 && status !== 408 && status !== 429;
       return { status, permanent };
@@ -491,13 +513,42 @@ export const posRoutes: FastifyPluginAsyncZod = async (fastify) => {
           case 'COLLECT_PAYMENT':
           case 'REQUEST_BILL': {
             if (!target) { results.push({ opId: op.opId, ok: false, status: 409, permanent: false, error: 'no target order yet' }); break; }
-            const prior = await prisma.order.findUnique({ where: { id: target, tenantId }, select: { status: true } });
-            const order = await updateOrder(tenantId, target, op.body);
-            await applyOrderStatusSideEffects(tenantId, order, prior?.status ?? null, {
-              payments: op.body?.payments,
-              redeemedPointsAmount: op.body?.redeemedPointsAmount,
+            // These were the only ops NOT wrapped in withIdempotency, even
+            // though the client has always sent `idempotencyKey: pay:<opId>`
+            // for COLLECT_PAYMENT. That mattered: the outbox's stall detector
+            // can restart the engine while a request is still in flight and
+            // re-send the same op, and applyOrderStatusSideEffects is not
+            // idempotent on its own — a replay writes a second Payment row,
+            // accrues loyalty points twice and deducts stock twice. Real money,
+            // silently doubled.
+            const { statusCode, body } = await withIdempotency(
+              tenantId, `PUT /api/orders/:id#${op.kind}`, op.idempotencyKey,
+              async () => {
+                const prior = await prisma.order.findUnique({ where: { id: target, tenantId }, select: { status: true } });
+                const order = await updateOrder(tenantId, target, op.body);
+                await applyOrderStatusSideEffects(tenantId, order, prior?.status ?? null, {
+                  payments: op.body?.payments,
+                  redeemedPointsAmount: op.body?.redeemedPointsAmount,
+                });
+                return { statusCode: 200, body: { id: order.id, status: order.status } };
+              },
+            );
+            results.push({ opId: op.opId, ok: statusCode < 300, status: statusCode, body });
+            if (statusCode >= 300) failedAggregates.add(op.aggregateId);
+            break;
+          }
+
+          case 'ASSIGN_WAITER': {
+            if (!target) { results.push({ opId: op.opId, ok: false, status: 409, permanent: false, error: 'no target order yet' }); break; }
+            // No idempotency wrapper: assignOrder only sets three columns, so a
+            // replay lands on the same state — and a cached first response
+            // would be actively wrong for a field a manager can change again.
+            const assigned = await assignOrder(tenantId, target, {
+              waiterId: op.body?.waiterId,
+              waiterName: op.body?.waiterName,
             });
-            results.push({ opId: op.opId, ok: true, status: 200, body: { id: order.id, status: order.status } });
+            emitOrderUpdated(tenantId, assigned.branchId, assigned);
+            results.push({ opId: op.opId, ok: true, status: 200, body: { id: assigned.id } });
             break;
           }
 

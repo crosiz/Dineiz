@@ -7,8 +7,14 @@ import { toast } from 'sonner';
 import { getToken, getPosSession, clearPosSession, setPosShift } from '@/lib/pos-session';
 import { allowsViewMode, enterViewMode } from '@/lib/view-mode';
 import { ArrowRight, ChevronDown, Loader2, ShieldCheck } from 'lucide-react';
+import { API_URL } from '@/lib/api';
+import { pendingShiftCloses } from '@/lib/core/outbox';
+import { newOfflineShiftId, queueShiftOpen } from '@/lib/offline-shift';
+import { ServiceIllustration } from '@/components/ServiceIllustration';
 
-const API_URL = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:3001';
+// Past this with no answer, the shift opens on this terminal instead.
+const OPEN_TIMEOUT_MS = 8000;
+
 const DENOMS = [5000, 1000, 500, 100, 50, 20, 10];
 const QUICK = [2000, 5000, 10000];
 const pkr = (n: number) => `PKR ${Math.round(n).toLocaleString('en-US')}`;
@@ -53,19 +59,56 @@ export default function ShiftOpenGate() {
   // When the breakdown is open it is the source of truth for the amount.
   const amount = countByNote ? noteTotal : float === '' ? 0 : float;
 
+  const openOffline = (amount: number) => {
+    const s = getPosSession();
+    if (!s?.branchId || !s.userId) throw new Error('Sign in again to open a shift.');
+    const shiftId = newOfflineShiftId();
+    const openedAt = new Date().toISOString();
+    queueShiftOpen({ shiftId, branchId: s.branchId, userId: s.userId, openingFloat: amount, openedAt });
+    useCartStore.setState({ session: { ...session, shiftId } });
+    setPosShift({ shiftId, openedAt, openingFloat: amount });
+    localStorage.removeItem('pos_view_mode');
+    toast.success('Shift started offline. It will reach the server when the connection returns.', { duration: 5000 });
+    // A full load, not a client-side push: offline, the push would first try
+    // the server for the next screen's data, fail, and only then fall back.
+    setTimeout(() => window.location.assign('/pos/home'), 600);
+  };
+
   const handleStartShift = async () => {
     if (submitting) return;
-    if (amount < 0) {
+    if (!Number.isFinite(amount) || amount < 0) {
       toast.error('Enter a valid float amount');
       return;
     }
     setSubmitting(true);
     try {
-      const res = await fetch(`${API_URL}/api/shifts/open`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${getToken()}` },
-        body: JSON.stringify({ branchId: session?.branchId, openingFloat: amount }),
-      });
+      // No connection, no answer in time, or a server that can't do it right
+      // now: open the shift on this terminal instead (lib/offline-shift.ts).
+      // A timed-out request may still have opened one server-side; that's
+      // fine, the registration then finds it and this terminal joins it.
+      let res: Response | null = null;
+      // A previous offline shift must finish registering/closing first.
+      // Start a separate local shift, never accidentally resume that old one.
+      if (navigator.onLine !== false && pendingShiftCloses().length === 0) {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), OPEN_TIMEOUT_MS);
+        try {
+          res = await fetch(`${API_URL}/api/shifts/open`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${getToken()}` },
+            body: JSON.stringify({ branchId: session?.branchId || getPosSession()?.branchId, openingFloat: amount }),
+            signal: controller.signal,
+          });
+        } catch {
+          res = null;
+        } finally {
+          clearTimeout(timer);
+        }
+      }
+      if (!res || res.status >= 500) {
+        openOffline(amount);
+        return;
+      }
 
       // A shift is already open for this branch/cashier — adopt it rather than
       // erroring. Pull its real openedAt / float from the server so the home
@@ -166,14 +209,19 @@ export default function ShiftOpenGate() {
 
           {/* Float — the only scrolling region */}
           <div className="p-6 overflow-y-auto flex-1 min-h-0">
-            <label htmlFor="floatInput" className="block text-[13px] font-bold text-slate-900">
-              Opening cash float
-            </label>
-            <p className="text-[12px] text-slate-500 mt-0.5">
-              Count what&apos;s physically in the drawer right now.
-            </p>
+            <div className="flex items-center gap-3">
+              <div className="min-w-0 flex-1">
+                <label htmlFor="floatInput" className="block text-[13px] font-bold text-slate-900">
+                  Opening cash float
+                </label>
+                <p className="text-[12px] text-slate-500 mt-0.5">
+                  Count what&apos;s physically in the drawer right now.
+                </p>
+              </div>
+              <ServiceIllustration kind="open-shift" className="w-[88px] h-[70px] shrink-0 -my-2" />
+            </div>
 
-            <div className="mt-3 h-16 rounded-xl border-2 border-slate-200 bg-white flex items-center gap-3 px-4 transition-colors focus-within:border-[#FF5722]">
+            <div className="mt-3 h-16 rounded-xl border-2 border-slate-200 bg-white flex items-center gap-3 px-4 transition-colors focus-within:border-brand">
               <span className="text-[15px] font-semibold text-slate-400 shrink-0">PKR</span>
               {/* type="text" + inputMode: a number input renders its own inset
                   field chrome (the faint box the amount sat in) even with
@@ -203,7 +251,7 @@ export default function ShiftOpenGate() {
                     onClick={() => setFloat(v)}
                     className={`h-9 rounded-lg text-[13px] font-bold border transition-colors ${
                       float === v
-                        ? 'border-[#FF5722] bg-[#FF5722]/10 text-[#FF5722]'
+                        ? 'border-brand bg-brand/10 text-brand'
                         : 'border-slate-200 text-slate-600 hover:border-slate-300 hover:bg-slate-50'
                     }`}
                   >
@@ -240,7 +288,7 @@ export default function ShiftOpenGate() {
                           const n = Number(e.target.value.replace(/[^\d]/g, '').slice(0, 4));
                           setNotes((p) => ({ ...p, [d]: n || 0 }));
                         }}
-                        className="w-14 h-8 text-center rounded-lg border border-slate-200 bg-white text-[13px] font-semibold text-slate-900 outline-none focus:border-[#FF5722] focus:shadow-none focus-visible:shadow-none"
+                        className="w-14 h-8 text-center rounded-lg border border-slate-200 bg-white text-[13px] font-semibold text-slate-900 outline-none focus:border-brand focus:shadow-none focus-visible:shadow-none"
                       />
                       <span className="ml-auto text-[13px] font-semibold text-slate-500 tabular-nums">{pkr(d * c)}</span>
                     </div>
@@ -260,7 +308,7 @@ export default function ShiftOpenGate() {
               type="button"
               onClick={handleStartShift}
               disabled={submitting}
-              className="w-full h-[52px] rounded-xl bg-[var(--pos-primary,#FF5722)] text-white font-bold text-[15px] flex items-center justify-center gap-2 transition-all hover:brightness-105 active:scale-[0.99] disabled:opacity-60 disabled:active:scale-100"
+              className="w-full h-[52px] rounded-xl bg-brand text-white font-bold text-[15px] flex items-center justify-center gap-2 transition-all hover:brightness-105 active:scale-[0.99] disabled:opacity-60 disabled:active:scale-100"
             >
               {submitting ? (
                 <><Loader2 size={18} className="animate-spin" /> Starting…</>

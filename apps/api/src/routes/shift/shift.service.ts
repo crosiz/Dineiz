@@ -3,8 +3,10 @@ import crypto from 'crypto';
 import { fromZonedTime } from 'date-fns-tz';
 import { emitShiftEvent, emitBreakEvent, emitDashboardStatsUpdated } from '../../lib/socket';
 import { recomputeShiftAggregate } from '../../lib/shiftAggregate';
+import { computeShiftTotals, refreezeShiftTotals } from '../../lib/shiftTotals';
 import { getBusinessDayRange } from '../../lib/date-utils';
 import { applyOrderStatusSideEffects } from '../order/order.service';
+import { enqueueCustomWebhookEvent } from '../../lib/webhooks';
 import {
   OpenShiftSchema, CloseShiftSchema, CashEntrySchema,
 } from './shift.schema';
@@ -191,12 +193,42 @@ export async function getShift(tenantId: string, id: string) {
   return { ...shift, waiterStats, managerOverrides };
 }
 
-export async function openShift(tenantId: string, userId: string, data: { branchId: string; openingFloat: number }) {
+// How far back an offline-opened shift may date its opening. Past this the
+// terminal's clock, not the shift, is the likelier story.
+const MAX_OFFLINE_OPEN_AGE_MS = 24 * 60 * 60 * 1000;
+
+export async function openShift(
+  tenantId: string,
+  userId: string,
+  data: { branchId: string; openingFloat: number; clientShiftId?: string; openedAt?: string },
+) {
+  // Replay of a shift this terminal opened offline: the first attempt may have
+  // landed and its answer been lost, so the same id again is not an error.
+  if (data.clientShiftId) {
+    const same = await prisma.shift.findUnique({
+      where: { id: data.clientShiftId },
+      include: { user: { select: { id: true, name: true } } },
+    });
+    if (same) {
+      if (same.tenantId !== tenantId || same.branchId !== data.branchId || same.userId !== userId) {
+        return { conflict: true, shiftId: null as string | null, idTaken: true };
+      }
+      return { conflict: false, shift: same, replayed: true };
+    }
+  }
+
   const existing = await prisma.shift.findFirst({ where: { branchId: data.branchId, userId, tenantId, status: 'OPEN' } });
   if (existing) return { conflict: true, shiftId: existing.id };
 
+  const now = Date.now();
+  const requested = data.openedAt ? new Date(data.openedAt).getTime() : NaN;
+  const openedAt = new Date(Number.isFinite(requested) ? Math.min(now, Math.max(now - MAX_OFFLINE_OPEN_AGE_MS, requested)) : now);
+
   const shift = await prisma.shift.create({
-    data: { tenantId, branchId: data.branchId, userId, openingFloat: data.openingFloat, status: 'OPEN' },
+    data: {
+      ...(data.clientShiftId ? { id: data.clientShiftId } : {}),
+      tenantId, branchId: data.branchId, userId, openingFloat: data.openingFloat, status: 'OPEN', openedAt,
+    },
     include: { user: { select: { id: true, name: true } } },
   });
   // Write OPENED activity record
@@ -205,6 +237,7 @@ export async function openShift(tenantId: string, userId: string, data: { branch
   });
   emitShiftEvent(data.branchId, 'opened', shift.id);
   emitDashboardStatsUpdated(tenantId, data.branchId);
+  enqueueCustomWebhookEvent({ tenantId, event: 'shift.opened', payload: shift }).catch(() => {});
   return { conflict: false, shift };
 }
 
@@ -217,22 +250,9 @@ export async function openShift(tenantId: string, userId: string, data: { branch
  * abandoned shift reads as PKR 0 in Shift Management no matter how much it
  * actually took.
  */
-export async function computeShiftTotals(shiftId: string) {
-  const [orderAgg, cashAgg, cardAgg] = await Promise.all([
-    prisma.order.aggregate({ where: { shiftId, status: { notIn: ['CANCELLED'] } }, _sum: { netAmount: true, discountAmount: true, taxAmount: true }, _count: { id: true } }),
-    prisma.payment.aggregate({ where: { order: { shiftId }, method: 'CASH', status: 'COMPLETED' }, _sum: { amount: true } }),
-    prisma.payment.aggregate({ where: { order: { shiftId }, method: 'CARD', status: 'COMPLETED' }, _sum: { amount: true } }),
-  ]);
-
-  return {
-    totalSales: orderAgg._sum.netAmount ?? 0,
-    totalDiscount: orderAgg._sum.discountAmount ?? 0,
-    totalTax: orderAgg._sum.taxAmount ?? 0,
-    totalOrders: orderAgg._count.id,
-    totalCash: cashAgg._sum.amount ?? 0,
-    totalCard: cardAgg._sum.amount ?? 0,
-  };
-}
+// Moved to lib/shiftTotals.ts so the order service can refreeze a closed
+// shift without importing this module. Re-exported for existing callers.
+export { computeShiftTotals };
 
 export interface CloseShiftInput {
   /** Cash the cashier physically counted. `null` = never counted (force close). */
@@ -255,6 +275,12 @@ export interface CloseShiftInput {
    */
   pendingSync?: boolean;
   pendingSyncCount?: number;
+  /**
+   * When the cashier actually closed. A terminal that closed with no
+   * connection replays the close later; stamping it with the server's clock
+   * then would add the whole outage to the shift. Clamped to [openedAt, now].
+   */
+  closedAt?: string;
 }
 
 export async function closeShift(tenantId: string, id: string, data: CloseShiftInput) {
@@ -326,7 +352,11 @@ export async function closeShift(tenantId: string, id: string, data: CloseShiftI
   const counted = data.closingCash;
   const cashVariance = counted === null ? null : parseFloat((counted - expectedCash).toFixed(2));
   const denominations = data.denominations ?? [];
-  const closedAt = new Date();
+  const nowMs = Date.now();
+  const requestedClose = data.closedAt ? new Date(data.closedAt).getTime() : NaN;
+  const closedAt = new Date(
+    Number.isFinite(requestedClose) ? Math.min(nowMs, Math.max(shift.openedAt.getTime(), requestedClose)) : nowMs,
+  );
 
   // Read outside the transaction. Everything inside an interactive transaction
   // races Prisma's 5s timeout, and on a remote Postgres each round trip is
@@ -415,6 +445,9 @@ export async function closeShift(tenantId: string, id: string, data: CloseShiftI
 
   emitShiftEvent(shift.branchId, data.pendingSync ? 'pending_sync' : 'closed', id);
   emitDashboardStatsUpdated(tenantId, shift.branchId);
+  if (!data.pendingSync) {
+    enqueueCustomWebhookEvent({ tenantId, event: 'shift.closed', payload: closed }).catch(() => {});
+  }
   return closed;
 }
 
@@ -430,18 +463,15 @@ export async function completeShiftSync(tenantId: string, id: string) {
   if (shift.status === 'CLOSED') return { ok: true, alreadyClosed: true };
   if (shift.status !== 'PENDING_SYNC') return { error: `Shift is ${shift.status}, not PENDING_SYNC` };
 
-  const { totalSales, totalDiscount, totalTax, totalOrders, totalCash, totalCard } = await computeShiftTotals(id);
   await recomputeShiftAggregate(id).catch(() => {});
 
   await prisma.shift.update({
     where: { id },
-    data: {
-      status: 'CLOSED',
-      pendingSyncAt: null,
-      pendingSyncCount: null,
-      totalSales, totalCash, totalCard, totalDiscount, totalTax, totalOrders,
-    },
+    data: { status: 'CLOSED', pendingSyncAt: null, pendingSyncCount: null },
   });
+  // Totals AND the cash variance: the drawer was counted against an expected
+  // figure that didn't yet include the payments that have just landed.
+  await refreezeShiftTotals(id, 'queued payments finished syncing');
   await prisma.shiftActivity.create({
     data: { shiftId: id, activityType: 'CLOSED', notes: 'Background sync completed — shift finalised' },
   }).catch(() => {});
@@ -463,39 +493,8 @@ export async function canCloseShift(tenantId: string, branchId: string, shiftId:
     },
   });
 
-  // Phantom orders — no items, no value, no payments — can never be "settled"
-  // (there's nothing to charge) and shouldn't trap the cashier at close. They
-  // come from a New Order that was sent with an empty cart, or an ITEM_ADDED
-  // batch that never synced.
-  //
-  // BUT this check runs on every "Close Shift" tap (GET /api/shifts/can-close,
-  // POSTopBar.handleCloseShiftClick), not just on confirm — and a table-tap
-  // creates the order server-side with zero items *before* the cashier adds
-  // anything, by design (it reserves the table/order number immediately). If
-  // the cashier punches items, sends to kitchen, collects payment, and checks
-  // Close Shift within the same window the ADD_ITEMS/COLLECT_PAYMENT ops are
-  // still in flight to the server (normal outbox latency, or a slow Neon
-  // cold-start — both observed live), this used to see the order in its
-  // still-empty server state and permanently cancel it. The cashier's local
-  // view already showed it paid, so nothing looked wrong until close-shift's
-  // drawer total came up short by exactly that order's value. Once cancelled
-  // here, the queued item/payment ops arrive too late — the order is gone.
-  // A minimum age gives any in-flight sync room to land before we treat an
-  // empty order as truly abandoned rather than merely mid-flight.
-  const PHANTOM_MIN_AGE_MS = 3 * 60 * 1000;
-  const phantoms = openOrders.filter(
-    (o) =>
-      o._count.items === 0 && o._count.payments === 0 && (o.totalAmount ?? 0) <= 0 && (o.netAmount ?? 0) <= 0 &&
-      o.createdAt.getTime() < Date.now() - PHANTOM_MIN_AGE_MS,
-  );
-  if (phantoms.length > 0) {
-    await prisma.order.updateMany({
-      where: { id: { in: phantoms.map((o) => o.id) } },
-      data: { status: 'CANCELLED', notes: 'Auto-voided at shift close: empty order (no items, no value).' },
-    });
-  }
-
-  const pendingOrders = openOrders.filter((o) => !phantoms.includes(o));
+  // Reads must never cancel an order: offline item/payment writes can arrive much later.
+  const pendingOrders = openOrders;
 
   if (pendingOrders.length > 0) {
     blockers.push({
@@ -522,20 +521,32 @@ export async function canCloseShift(tenantId: string, branchId: string, shiftId:
     const branch = await prisma.branch.findUnique({ where: { id: branchId }, select: { timezone: true } });
     const { from, to } = getBusinessDayRange(branch?.timezone || 'Asia/Karachi');
 
-    const branchPending = await prisma.order.count({
+    // Returned as a list, not just a count. With only a number, the POS could
+    // say "1 order from today is not settled" but not WHICH — and since these
+    // can belong to other (already closed) shifts, the cashier looked through
+    // their own tickets, found nothing open, and was stuck.
+    const branchPending = await prisma.order.findMany({
       where: {
         branchId, tenantId,
         status: { in: ['PENDING', 'IN_KITCHEN', 'READY'] },
+        // Own-shift orders are already listed above. Historical closed shifts
+        // belong to the orphan-resolution flow, not this cashier's close.
+        shiftId: null,
         createdAt: { gte: from, lte: to },
-        items: { some: {} }, // ignore phantom empty orders (see above)
+        items: { some: {} },
       },
+      select: { id: true, orderNumber: true, totalAmount: true, netAmount: true, status: true, table: { select: { label: true } } },
+      orderBy: { createdAt: 'asc' },
+      take: 40,
     });
 
-    if (branchPending > 0) {
+    if (branchPending.length > 0) {
+      const n = branchPending.length;
       blockers.push({
         type: 'SOLE_CASHIER_ACTIVE',
-        message: `You are the only cashier on shift at this branch. There are ${branchPending} orders from today that have not been settled. Closing your shift would leave these orders unresolved.`,
-        count: branchPending,
+        message: `You're the last cashier on shift, and ${n === 1 ? '1 order from today is' : `${n} orders from today are`} still open at this branch. Settle or cancel ${n === 1 ? 'it' : 'them'} first, or ask a manager to close anyway.`,
+        count: n,
+        orders: branchPending,
       });
     }
   } else if (activeShifts.length > 1) {
@@ -562,12 +573,19 @@ export async function canCloseShift(tenantId: string, branchId: string, shiftId:
   return { canClose: blockers.length === 0, blockers };
 }
 
-export async function addCashEntry(tenantId: string, id: string, data: { type: 'CASH_IN' | 'CASH_OUT'; amount: number; reason?: string }) {
+export async function addCashEntry(tenantId: string, id: string, data: { type: 'CASH_IN' | 'CASH_OUT'; amount: number; reason?: string; clientEntryId?: string }) {
+  // The client supplies an immutable operation id. A lost response must not
+  // double-record cash, including when the retry arrives after shift close.
+  if (data.clientEntryId) {
+    const existing = await prisma.shiftCashEntry.findFirst({ where: { id: data.clientEntryId, shiftId: id, shift: { tenantId } } });
+    if (existing) return existing;
+  }
   const shift = await prisma.shift.findFirst({ where: { id, tenantId, status: 'OPEN' } });
   if (!shift) return null;
-  const entry = await prisma.shiftCashEntry.create({ data: { shiftId: id, type: data.type, amount: data.amount, reason: data.reason } });
+  return prisma.$transaction(async tx => {
+  const entry = await tx.shiftCashEntry.create({ data: { ...(data.clientEntryId ? { id: data.clientEntryId } : {}), shiftId: id, type: data.type, amount: data.amount, reason: data.reason } });
   // Mirror to ShiftActivity for timeline
-  await prisma.shiftActivity.create({
+  await tx.shiftActivity.create({
     data: {
       shiftId: id,
       activityType: data.type === 'CASH_IN' ? 'CASH_IN' : 'CASH_OUT',
@@ -577,6 +595,13 @@ export async function addCashEntry(tenantId: string, id: string, data: { type: '
     },
   });
   return entry;
+  }).catch(async error => {
+    if (data.clientEntryId && error?.code === 'P2002') {
+      const existing = await prisma.shiftCashEntry.findFirst({ where: { id: data.clientEntryId, shiftId: id, shift: { tenantId } } });
+      if (existing) return existing;
+    }
+    throw error;
+  });
 }
 
 export async function getShiftSummary(tenantId: string, id: string) {
@@ -590,7 +615,7 @@ export async function getShiftSummary(tenantId: string, id: string) {
   // less expected in the drawer and looked broken. This also makes the figure
   // agree with ShiftAggregate (lib/shiftAggregate.ts), which has always
   // counted COMPLETED only. Unpaid work is reported separately below.
-  const [orderAgg, cashAgg, cardAgg, digitalAgg, totalOrders, unpaidOrdersList, cashEntryAgg, breaks] = await Promise.all([
+  const [orderAgg, cashAgg, cardAgg, digitalAgg, totalOrders, unpaidOrdersList, cashEntryAgg, breaks, paidOrders] = await Promise.all([
     prisma.order.aggregate({ where: { shiftId: id, status: 'COMPLETED' }, _sum: { netAmount: true, discountAmount: true, taxAmount: true } }),
     prisma.payment.aggregate({ where: { order: { shiftId: id }, method: 'CASH', status: 'COMPLETED' }, _sum: { amount: true } }),
     prisma.payment.aggregate({ where: { order: { shiftId: id }, method: 'CARD', status: 'COMPLETED' }, _sum: { amount: true } }),
@@ -610,6 +635,11 @@ export async function getShiftSummary(tenantId: string, id: string) {
     }),
     prisma.shiftCashEntry.groupBy({ by: ['type'], where: { shiftId: id }, _sum: { amount: true } }),
     prisma.shiftBreak.findMany({ where: { shiftId: id }, select: { startedAt: true, endedAt: true, durationMinutes: true } }),
+    // Which orders the totals above include. A terminal that has taken a
+    // payment still on its way here adds exactly the orders missing from this
+    // list, so its close screen never shows less cash than the drawer holds,
+    // and never counts one twice (the payment may already have landed).
+    prisma.order.findMany({ where: { shiftId: id, status: 'COMPLETED' }, select: { id: true, orderNumber: true } }),
   ]);
 
   const totalCash = cashAgg._sum.amount ?? 0;
@@ -646,6 +676,7 @@ export async function getShiftSummary(tenantId: string, id: string) {
     breakCount: breaks.filter((b) => b.endedAt !== null).length,
     totalBreakMinutes: breaks.reduce((s, b) => s + (b.durationMinutes ?? 0), 0),
     onBreak: breaks.some((b) => b.endedAt === null),
+    paidOrders,
   };
 }
 
@@ -827,7 +858,12 @@ export async function startBreak(tenantId: string, shiftId: string, userId: stri
   return { breakId: shiftBreak.id, startedAt: shiftBreak.startedAt };
 }
 
-export async function endBreak(tenantId: string, shiftId: string, userId: string) {
+// `requestedEndedAt`: when the cashier actually came back. A terminal that
+// signs back in with no connection reports the break end later, once it
+// reconnects; stamping it with the server's clock then would bill the whole
+// outage as break time. Clamped to [break start, now] so a wrong or hostile
+// tablet clock can't produce a negative or future break.
+export async function endBreak(tenantId: string, shiftId: string, userId: string, requestedEndedAt?: Date) {
   const shift = await prisma.shift.findFirst({
     where: { id: shiftId, tenantId },
     select: { id: true, branchId: true, user: { select: { name: true } } },
@@ -837,7 +873,13 @@ export async function endBreak(tenantId: string, shiftId: string, userId: string
   const openBreak = await prisma.shiftBreak.findFirst({ where: { shiftId, endedAt: null }, orderBy: { startedAt: 'desc' } });
   if (!openBreak) return { error: 'No active break found', alreadyEnded: true };
 
-  const endedAt = new Date();
+  const now = Date.now();
+  const requested = requestedEndedAt?.getTime();
+  const endedAt = new Date(
+    requested !== undefined && Number.isFinite(requested)
+      ? Math.min(now, Math.max(openBreak.startedAt.getTime(), requested))
+      : now,
+  );
   const durationMinutes = Math.round((endedAt.getTime() - openBreak.startedAt.getTime()) / 60_000);
 
   const updated = await prisma.shiftBreak.update({
@@ -861,3 +903,27 @@ export async function endBreak(tenantId: string, shiftId: string, userId: string
 }
 
 export * from './shift-report.service';
+
+/** Idempotent offline break journal. A retry never creates a second break. */
+export async function replayBreak(tenantId: string, shiftId: string, userId: string, input: { clientBreakId: string; startedAt: string; endedAt?: string }) {
+  return prisma.$transaction(async tx => {
+    const shift = await tx.shift.findFirst({ where: { id: shiftId, tenantId, userId } });
+    if (!shift) return { error: 'Shift not found for this staff member' };
+    const existing = await tx.shiftBreak.findUnique({ where: { id: input.clientBreakId } });
+    if (existing && existing.shiftId !== shiftId) return { error: 'Break reference belongs to another shift' };
+    if (existing?.endedAt) return existing;
+    const ceiling = Math.min(Date.now(), shift.closedAt?.getTime() ?? Date.now());
+    const startedAt = existing?.startedAt ?? new Date(Math.min(ceiling, Math.max(shift.openedAt.getTime(), new Date(input.startedAt).getTime())));
+    const endedAt = input.endedAt ? new Date(Math.min(ceiling, Math.max(startedAt.getTime(), new Date(input.endedAt).getTime()))) : undefined;
+    if (!existing && shift.status !== 'OPEN' && !endedAt) return { error: 'Cannot start a break on a closed shift' };
+    const durationMinutes = endedAt ? Math.round((endedAt.getTime() - startedAt.getTime()) / 60000) : undefined;
+    const result = await tx.shiftBreak.upsert({
+      where: { id: input.clientBreakId },
+      create: { id: input.clientBreakId, shiftId, startedAt, endedAt, durationMinutes },
+      update: endedAt ? { endedAt, durationMinutes } : {},
+    });
+    if (!existing) await tx.shiftActivity.create({ data: { shiftId, activityType: 'BREAK_START', performedById: userId, notes: 'Break started', metadata: { breakId: result.id, startedAt: startedAt.toISOString(), source: 'TERMINAL' } } });
+    if (endedAt && !existing?.endedAt) await tx.shiftActivity.create({ data: { shiftId, activityType: 'BREAK_END', performedById: userId, notes: `Break ended — ${durationMinutes} minutes`, metadata: { breakId: result.id, endedAt: endedAt.toISOString(), source: 'TERMINAL' } } });
+    return result;
+  }, { isolationLevel: 'Serializable' });
+}

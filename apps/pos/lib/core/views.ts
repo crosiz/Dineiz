@@ -6,6 +6,11 @@ import {
   type DerivedTableStatus,
   type TableStatusOverride,
 } from '@dineiz/schemas';
+import { API_URL } from '@/lib/api';
+import { computeTotals, resolveTaxConfig } from '@/lib/pricing';
+import { useBrandingStore } from '@/lib/branding-store';
+import { getPosSession } from '@/lib/pos-session';
+import { resolveShiftId } from '@/lib/offline-shift';
 
 export interface OrderViewItem {
   lineId: string;
@@ -175,13 +180,11 @@ export const useViews = create<ViewStore>((set) => ({
 // ─── THE REDUCER: pure function, event → new state ──────────────────────────
 
 function readCleaningMinutes(): number {
-  try {
-    const b = JSON.parse(localStorage.getItem('pos_branding') ?? '{}');
-    const m = Number(b.tableCleaningMinutes ?? b.pos?.tableCleaningMinutes);
-    return Number.isFinite(m) && m >= 0 ? m : 5;
-  } catch {
-    return 5;
-  }
+  // Reactive store, not a hand-rolled localStorage parse — the branding store
+  // is the single source and it stays in sync with live admin pushes.
+  const b = useBrandingStore.getState().branding as any;
+  const m = Number(b?.tableCleaningMinutes ?? b?.pos?.tableCleaningMinutes);
+  return Number.isFinite(m) && m >= 0 ? m : 5;
 }
 
 function reduce(state: ViewStore, e: PosEvent): Partial<ViewStore> {
@@ -219,7 +222,9 @@ function reduce(state: ViewStore, e: PosEvent): Partial<ViewStore> {
         items: [],
         subtotal: 0, taxAmount: 0, discountAmount: 0, discountReason: null, netAmount: 0,
         paymentMethod: null, payments: null, redeemedPointsAmount: null, cashReceived: 0, change: 0,
-        shiftId: e.shiftId,
+        // Through the alias: a shift opened offline may have joined one the
+        // server already had (lib/offline-shift.ts).
+        shiftId: resolveShiftId(e.shiftId),
         cashierId: e.actorId,
         cashierName: e.actorName,
         customerId: null,
@@ -406,7 +411,7 @@ function reduce(state: ViewStore, e: PosEvent): Partial<ViewStore> {
     case 'ORDER_ADOPTED': {
       // Orphan pulled into a new shift (spec Part 2). Locally, re-home it so
       // it shows on the adopting cashier's shift-scoped board straight away.
-      patchOrder({ shiftId: e.payload.intoShiftId ?? e.shiftId });
+      patchOrder({ shiftId: e.payload.intoShiftId ?? resolveShiftId(e.shiftId) });
       touch(orders[e.aggregateId]?.tableId);
       break;
     }
@@ -592,7 +597,7 @@ function deriveTableView(
   return {
     ...t,
     status,
-    occupiedSince: busy ? (t.occupiedSince ?? new Date(now).toISOString()) : null,
+    occupiedSince: busy ? (t.occupiedSince ?? onTable.find(o => ['PENDING', 'IN_KITCHEN', 'READY', 'SERVED'].includes(o.status))?.createdAt ?? new Date(now).toISOString()) : null,
     activeOrderId,
   };
 }
@@ -628,34 +633,90 @@ export function startTableReconcile(intervalMs = 60_000): () => void {
   return () => clearInterval(h);
 }
 
+/**
+ * Re-derive an order's money from its live lines.
+ *
+ * This is the figure that actually reaches the database — `createOrderBody`
+ * ships this `taxAmount`/`netAmount`, and `collectPaymentBody` bills this
+ * `netAmount`. It used to do its own arithmetic: always the cash rate, the
+ * enabled flags ignored entirely, `pos_branding` re-parsed out of localStorage
+ * on every single item add and only at the top level (so a rate delivered under
+ * `branding.pos.*` silently fell back to a hardcoded 5%). The cart could show
+ * one total and the server receive another, and a tenant with tax switched off
+ * was charged anyway.
+ *
+ * Now the same `computeTotals` the cart uses, off the same reactive branding
+ * store the rest of the app reads ([[architecture/settings-persistence]]'s
+ * rule — no component parses `pos_branding` by hand).
+ *
+ * `paymentMethod` is only known once a payment is collected; before that an
+ * order is priced at the cash rate, which is what the kitchen ticket and the
+ * pre-payment bill both assume.
+ */
 function recalc(orders: Record<string, OrderView>, orderId: string) {
   const o = orders[orderId];
   if (!o) return;
   const active = o.items.filter((i) => !i.voided);
   const subtotal = active.reduce((s, i) => s + i.qty * i.unitPrice, 0);
-  let branding: any = {};
-  try { branding = JSON.parse(localStorage.getItem('pos_branding') ?? '{}'); } catch {}
-  const rate = branding.cashTaxRate ?? 5;
-  const taxAmount = Math.round((subtotal - o.discountAmount) * (rate / 100));
-  orders[orderId] = { ...o, subtotal, taxAmount, netAmount: subtotal - o.discountAmount + taxAmount };
+  const totals = computeTotals({
+    subtotal,
+    discount: o.discountAmount,
+    method: o.paymentMethod ?? 'CASH',
+    config: resolveTaxConfig(useBrandingStore.getState().branding),
+  });
+  orders[orderId] = {
+    ...o,
+    subtotal: totals.subtotal,
+    taxAmount: totals.taxAmount,
+    netAmount: totals.total,
+  };
 }
 
 // ─── REBUILD: replay all events on cold start ───────────────────────────────
 
 export async function rebuildViews(): Promise<void> {
+  // The floor plan is reference data fetched from the server. A tablet that
+  // cold-starts with no network used to come up with an empty Tables screen:
+  // the only persisted copy lived in the 'snapshot', which is taken only on a
+  // manual compact. The last floor plan seen is now kept on its own (see
+  // persistFloorPlan) and restored first; a snapshot, when there is one, still
+  // wins because it is at least as new.
+  const floor = await edb.views.get(FLOOR_PLAN_KEY);
+  if (floor?.value?.branchId && floor.value.branchId === currentBranchId()) {
+    useViews.getState()._setSnapshot({ tables: floor.value.tables });
+  }
+  const referenceKey = serverOrdersCacheKey();
+  const referenceOrders = referenceKey ? await edb.views.get(referenceKey) : null;
+  if (referenceOrders) useViews.getState()._setSnapshot({ orders: referenceOrders.value });
   const snapshot = await edb.views.get('snapshot');
   if (snapshot) {
     useViews.getState()._setSnapshot(snapshot.value);
   }
+  // Server-origin orders have no ORDER_CREATED event on this device. Restore
+  // their durable starting point before replaying a payment or item change.
+  const basePrefix = orderReplayPrefix();
+  const orderBases = basePrefix ? await edb.views.where('key').startsWith(basePrefix).toArray() : [];
+  const baseVersions = new Map<string, number>();
+  const restoredOrders = { ...useViews.getState().orders };
+  for (const base of orderBases) {
+    const order = base.value as OrderView;
+    if (snapshot?.value?.orders?.[order.id] && snapshot.version >= base.version) continue;
+    restoredOrders[order.id] = order;
+    baseVersions.set(order.id, base.version);
+  }
+  useViews.getState()._setSnapshot({ orders: restoredOrders });
   const lastSeq = snapshot?.version ?? 0;
-  const events = await edb.events.where('seq').above(lastSeq).sortBy('seq');
+  const replayFrom = Math.min(lastSeq, ...Array.from(baseVersions.values()));
+  const events = await edb.events.where('seq').above(replayFrom).sortBy('seq');
   const apply = useViews.getState()._applyEvent;
   // SUPERSEDED = "this event is void, act as if it never happened" — both for a
   // stale duplicate the outbox collapsed AND for a poisoned event an operator
   // dismissed (outbox.discardStuckEvent). Skipping it here is what makes
   // dismissing a rejected PKR-0 / half-total payment actually put the order
   // back on the board instead of leaving it "paid" locally forever.
-  for (const e of events) if (e.syncState !== 'SUPERSEDED') apply(e);
+  for (const e of events) {
+    if (e.syncState !== 'SUPERSEDED' && e.seq > (baseVersions.get(e.aggregateId) ?? lastSeq)) apply(e);
+  }
 
   // Re-apply any serverId reconciliations persisted by reconcileServerId —
   // these aren't events (they're a shipping-layer detail, not a fact about
@@ -671,7 +732,53 @@ export async function rebuildViews(): Promise<void> {
     useViews.getState()._setSnapshot({ orders: patched });
   }
 
+  // Restored tables carry whatever status they had when saved; derive it
+  // from the orders this terminal actually has now.
+  if (Object.keys(useViews.getState().tables).length > 0) reconcileTables();
+
   useViews.getState()._markReady();
+}
+
+function orderReplayPrefix(): string | null {
+  const session = getPosSession();
+  return session ? `orderBase:${session.tenantId}:${session.branchId}:` : null;
+}
+
+function serverOrdersCacheKey(): string | null {
+  const session = getPosSession();
+  return session ? `serverOrders:${session.tenantId}:${session.branchId}:${session.userId}` : null;
+}
+
+/** Must finish before a server-origin order's first local mutation is saved. */
+export async function ensureOrderReplayBase(order: OrderView): Promise<void> {
+  const prefix = orderReplayPrefix();
+  if (!prefix || !order.serverId || order.id !== order.serverId) return;
+  const key = prefix + order.id;
+  await edb.transaction('rw', edb.views, edb.events, async () => {
+    if (await edb.views.get(key)) return;
+    const previous = await edb.events.where('aggregateId').equals(order.id).sortBy('seq');
+    await edb.views.put({ key, value: order, version: previous.at(-1)?.seq ?? 0 });
+  });
+}
+
+// ─── FLOOR PLAN CACHE: tables survive a cold start with no network ─────────
+
+const FLOOR_PLAN_KEY = 'floorPlan';
+
+function currentBranchId(): string | null {
+  try {
+    return getPosSession()?.branchId ?? null;
+  } catch {
+    return null;
+  }
+}
+
+async function persistFloorPlan(branchId: string, tables: Record<string, TableView>): Promise<void> {
+  try {
+    await edb.views.put({ key: FLOOR_PLAN_KEY, value: { branchId, tables }, version: 0 });
+  } catch {
+    // Storage full or unavailable. The live copy in memory is unaffected.
+  }
 }
 
 // ─── SNAPSHOT: compact the log so replay stays fast ─────────────────────────
@@ -797,10 +904,26 @@ export function seedServerOrder(raw: any): string {
  * one, since a table's identity/floor-plan geometry is reference data, not
  * something an order event should be inventing.
  */
-export async function seedTablesFromServer(branchId: string): Promise<void> {
+// Callers that legitimately overlap: POSLayout's bootstrap, ClientTableMap's
+// own mount, the table:status_changed socket handler, and a reconnect resync —
+// which on a single visit to the Tables screen produced four identical
+// GET /api/floor-plan requests. Share one in-flight promise per branch instead;
+// a caller that arrives while a fetch is running awaits the same result.
+const inflightTableSeeds = new Map<string, Promise<void>>();
+
+export function seedTablesFromServer(branchId: string): Promise<void> {
+  const existing = inflightTableSeeds.get(branchId);
+  if (existing) return existing;
+  const p = doSeedTablesFromServer(branchId).finally(() => {
+    inflightTableSeeds.delete(branchId);
+  });
+  inflightTableSeeds.set(branchId, p);
+  return p;
+}
+
+async function doSeedTablesFromServer(branchId: string): Promise<void> {
   try {
     const { getToken } = await import('@/lib/pos-session');
-    const API_URL = process.env.NEXT_PUBLIC_API_URL ?? 'http://localhost:3001';
     const res = await fetch(`${API_URL}/api/floor-plan/${branchId}`, {
       headers: { Authorization: `Bearer ${getToken()}` },
     });
@@ -820,6 +943,18 @@ export async function seedTablesFromServer(branchId: string): Promise<void> {
       // server's for a table this terminal has never seen — otherwise a table
       // held OCCUPIED by a locally-punched order that hasn't synced yet would
       // get wiped to FREE the next time the floor plan is fetched.
+      //
+      // statusOverride is the one exception: it's a manager decision
+      // (RESERVED/INACTIVE/MERGED), never order-derived, so there is no local
+      // reducer that could ever set it for a change made on ANOTHER terminal
+      // (or the dashboard) — only this fetch can. Keeping it out of this
+      // branch meant a reservation set after a terminal had already loaded a
+      // table was invisible on that terminal forever, no matter how many
+      // times it reconnected or refetched: reconcileTables() below re-derives
+      // `status` from this same field, so the stale override silently won
+      // every time. Always take the server's; reconcileTables() then
+      // re-derives `status` from it plus this terminal's own local orders, so
+      // an order genuinely in flight locally still outranks a stale override.
       map[t.id] = local
         ? {
             ...local,
@@ -835,6 +970,7 @@ export async function seedTablesFromServer(branchId: string): Promise<void> {
             assignedWaiterId: t.assignedWaiterId ?? local.assignedWaiterId ?? null,
             assignedWaiterName: t.assignedWaiterName ?? local.assignedWaiterName ?? null,
             assignedWaiterColor: t.assignedWaiterColor ?? local.assignedWaiterColor ?? null,
+            statusOverride: (t.statusOverride as TableStatusOverride) ?? null,
           }
         : {
             id: t.id,
@@ -861,6 +997,7 @@ export async function seedTablesFromServer(branchId: string): Promise<void> {
     // Re-derive every table from the orders currently in the store so status
     // reflects local reality straight away.
     reconcileTables();
+    void persistFloorPlan(branchId, useViews.getState().tables);
   } catch {
     // Best-effort — table view just stays whatever it already was
   }
@@ -877,7 +1014,21 @@ export async function seedTablesFromServer(branchId: string): Promise<void> {
 // this conversion).
 function mapServerOrderToView(o: any): OrderView {
   const rawItems = Array.isArray(o.items) ? o.items : [];
+  // `total` is this endpoint's only order-level amount field, and it's
+  // tax-inclusive (order.service.ts's mapOrder sends `total: o.netAmount`) —
+  // there is no separate pre-tax subtotal in this response shape. Using it
+  // for BOTH `subtotal` and `netAmount` below used to make this order's
+  // pre-tax total (OrderDetailsModal's own "Total" line) come out equal to
+  // its final tax-inclusive amount for any order rebuilt from a live-orders
+  // pull (every page reload/reconnect/socket refresh, not just a one-off).
+  // Each line item's own `subtotal` IS present on this response, though
+  // (mapOrder: `subtotal: it.subtotal ?? unitPrice*quantity`) — summing
+  // those gives the real pre-tax figure without needing a server change.
   const total = Number(o.total ?? o.netAmount ?? o.totalAmount ?? o.subtotal ?? 0);
+  const computedSubtotal = rawItems.reduce(
+    (sum: number, it: any) => sum + (Number(it.subtotal) || (Number(it.unitPrice) || 0) * (Number(it.qty ?? it.quantity) || 1)),
+    0,
+  );
   return {
     id: o.id,
     serverId: o.id,
@@ -901,7 +1052,7 @@ function mapServerOrderToView(o: any): OrderView {
       voided: it.status === 'VOIDED',
       addOns: it.options?.addOns ?? [],
     })),
-    subtotal: total,
+    subtotal: computedSubtotal,
     taxAmount: Number(o.taxAmount ?? 0),
     discountAmount: Number(o.discountAmount ?? 0),
     discountReason: null,
@@ -958,7 +1109,6 @@ export async function refreshOrders(
 ): Promise<void> {
   try {
     const { getToken } = await import('@/lib/pos-session');
-    const API_URL = process.env.NEXT_PUBLIC_API_URL ?? 'http://localhost:3001';
     const qs = new URLSearchParams({ branchId });
     if (opts?.shiftId) qs.set('shiftId', opts.shiftId);
     const res = await fetch(`${API_URL}/api/orders/live?${qs.toString()}`, {
@@ -993,8 +1143,16 @@ export async function refreshOrders(
     // Keep every locally-known order not yet confirmed by the server list
     // (brand new, still in flight) exactly as-is — unless it's a stale
     // server-keyed duplicate of a client-created row we're about to re-add.
+    // Orders this terminal finished (paid, cancelled) stay too, for a day and
+    // a half. The live list never contains them, so they used to be dropped
+    // here as soon as the server had them: Home's "Orders paid / Sales",
+    // which counts this shift's completed orders on this terminal, fell back
+    // every few seconds and waited on the server's figure instead, which is
+    // exactly the delay the local count exists to avoid.
+    const keepFinishedSince = Date.now() - 36 * 60 * 60 * 1000;
     for (const [localId, o] of Object.entries(cur)) {
-      if (o.serverId) continue;
+      const finishedHere = TERMINAL_ORDER_STATUSES.has(o.status) && Date.parse(o.createdAt) >= keepFinishedSince;
+      if (o.serverId && !finishedHere) continue;
       if (o.orderNumber && byNumber.get(o.orderNumber) !== localId) continue;
       merged[localId] = o;
     }
@@ -1091,7 +1249,38 @@ export async function refreshOrders(
       seen.set(o.orderNumber, keepId);
     }
 
+    // Keep the latest server-only reference orders for an offline cold start.
+    // Client-created orders are rebuilt from their own events, never duplicated
+    // under the server ID. Immutable replay bases preserve local modifications.
+    const referenceKey = serverOrdersCacheKey();
+    if (referenceKey) {
+      const reference: Record<string, OrderView> = {};
+      for (const raw of list) {
+        const localId = bySeverId.get(raw.id) ?? (raw.orderNumber ? byNumber.get(raw.orderNumber) : undefined);
+        if (!localId || localId === raw.id) reference[raw.id] = mapServerOrderToView(raw);
+      }
+      await edb.views.put({ key: referenceKey, value: reference, version: 0 }).catch(() => {});
+    }
     useViews.getState()._setSnapshot({ orders: merged });
+    // Recover older installations that saved a payment but not its imported
+    // order. This restores the local projection only; it never changes server
+    // records or fabricates a confirmation. Rejections remain review blockers.
+    const session = getPosSession();
+    const savedPayments = await edb.events.where('type').equals('PAYMENT_COLLECTED')
+      .filter(e => e.branchId === session?.branchId && e.tenantId === session?.tenantId &&
+        !['SUPERSEDED', 'CONFIRMED'].includes(e.syncState)).sortBy('seq');
+    for (const payment of savedPayments) {
+      const order = useViews.getState().orders[payment.aggregateId];
+      if (!order || TERMINAL_ORDER_STATUSES.has(order.status) ||
+          !(Number(payment.payload.total) > 0) || Number(payment.payload.total) + 0.01 < order.netAmount) continue;
+      const prefix = orderReplayPrefix();
+      if (prefix) await edb.transaction('rw', edb.views, async () => {
+        const key = prefix + order.id;
+        if (!await edb.views.get(key)) await edb.views.put({ key, value: order, version: payment.seq - 1 });
+      });
+      useViews.getState()._applyEvent(payment);
+    }
+    reconcileTables();
   } catch {
     // Best-effort — orders view just stays whatever it already was
   }

@@ -15,6 +15,7 @@ import {
   handleDeleteItem,
   handleToggleAvailability,
   handleBulkToggleAvailability,
+  handleUpdateItemBranchConfig,
   handleToggleCategoryAvailability,
   handleCreateVariation,
   handleUpdateVariation,
@@ -38,7 +39,7 @@ export const menuRoutes: FastifyPluginAsyncZod = async (fastify) => {
 
   fastify.get('/api/menu', { preHandler: requireTenant }, async (req) => {
     const tenantId = req.user!.tenantId!;
-    const branchId = (req.query as any).branchId || req.user?.branchId || undefined;
+    const branchId = (req as any).scopedBranchId || (req.query as any).branchId || req.user?.branchId || undefined;
     // Short TTL — not meant to introduce visible staleness, just to absorb
     // bursts (every POS terminal syncing its IndexedDB menu cache on mount/
     // reconnect). Publishing invalidates it immediately below; direct item/
@@ -112,6 +113,11 @@ export const menuRoutes: FastifyPluginAsyncZod = async (fastify) => {
   fastify.put('/api/v1/menu/items/:id/availability', {
     preHandler: requireRole(ALL_STAFF),
   }, handleToggleAvailability);
+
+  // Per-branch config for one item (availability + price override for a single branch)
+  fastify.patch('/api/v1/menu/items/:id/branch-config', {
+    preHandler: requireRole(ALL_STAFF),
+  }, handleUpdateItemBranchConfig);
 
   // Bulk availability — POS Stock screen's "Mark Items Unavailable" action
   fastify.put('/api/menu/items/bulk-availability', {

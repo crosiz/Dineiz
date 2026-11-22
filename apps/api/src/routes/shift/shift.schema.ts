@@ -3,9 +3,17 @@ import { z } from 'zod';
 export const OpenShiftSchema = z.object({
   branchId: z.string().min(1),
   openingFloat: z.number().min(0).default(0),
+  // A terminal that opened the shift with no connection names it itself, and
+  // every order it took meanwhile already points at that id. Registering it
+  // under the same id is what lets those orders sync without being rewritten.
+  // Prefixed so an offline-opened shift is recognisable in the data.
+  clientShiftId: z.string().regex(/^shf_[A-Za-z0-9_-]{16,40}$/).optional(),
+  // When it was actually opened (clamped server-side).
+  openedAt: z.string().datetime().optional(),
 });
 
 export const CashEntrySchema = z.object({
+  clientEntryId: z.string().uuid().optional(),
   type: z.enum(['CASH_IN', 'CASH_OUT']),
   amount: z.number().positive(),
   reason: z.string().optional(),
@@ -27,6 +35,9 @@ export const CloseShiftSchema = z.object({
   // Spec Part 6 — the terminal still has queued events; close to PENDING_SYNC.
   pendingSync: z.boolean().optional(),
   pendingSyncCount: z.number().int().nonnegative().optional(),
+  // When the cashier actually closed; sent by a terminal replaying a close
+  // it made offline. Clamped server-side.
+  closedAt: z.string().datetime().optional(),
 });
 
 /**

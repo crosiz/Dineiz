@@ -1,6 +1,7 @@
 'use client';
 
 import { useEffect, useState } from 'react';
+import { Modal } from '@/components/ui/Modal';
 import { useRouter } from 'next/navigation';
 import { toast } from 'sonner';
 import { getToken } from '@/lib/pos-session';
@@ -13,10 +14,11 @@ import { VoidItemBottomSheet } from './order/VoidItemBottomSheet';
 import PaymentModal from '@/components/PaymentModal';
 import { useViews } from '@/lib/core/views';
 import { useBrandingStore } from '@/lib/branding-store';
-import { markReady, sendToKitchen, cancelOrder } from '@/lib/core/commands';
+import { assignWaiter, markReady, sendToKitchen, cancelOrder } from '@/lib/core/commands';
 import { isViewMode } from '@/lib/view-mode';
+import { API_URL } from '@/lib/api';
+import { Loader2, PlusCircle, ReceiptText, Trash2, UserPlus, X, XCircle } from 'lucide-react';
 
-const API_URL = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:3001';
 
 const STEPS = ['PENDING', 'IN_KITCHEN', 'READY', 'COMPLETED'] as const;
 
@@ -63,7 +65,13 @@ function detailFromView(v: any) {
     // otherwise the card shows PKR 893 while this modal hands PaymentModal
     // orderTotal 0, and payment for an unpriced-lines order gets blocked.
     netAmount: v.netAmount ?? v.totalAmount ?? v.total ?? v.subtotal ?? 0,
-    totalAmount: v.netAmount ?? v.totalAmount ?? v.total ?? v.subtotal ?? 0,
+    // `totalAmount` on the server means the pre-tax item subtotal (see
+    // order.service.ts's createOrder: "Subtotal = totalAmount"). This used to
+    // alias it to the same tax-inclusive figure as `netAmount` — harmless
+    // while nothing read it, but it's what this screen's own "Total" line
+    // below now reads, so it has to be the real subtotal (`v.subtotal`, the
+    // OrderView field), not a second copy of the final amount.
+    totalAmount: v.subtotal ?? 0,
     taxAmount: v.taxAmount ?? 0,
     discountAmount: v.discountAmount ?? 0,
     billRequestedAt: v.billRequestedAt ?? null,
@@ -210,24 +218,21 @@ export function OrderDetailsModal({ orderId, onClose, useKDS, readOnly, onChange
     // cashier about what they already did. Shipping to the server, with
     // retry/backoff, is the outbox's job now (lib/core/outbox.ts's
     // UPDATE_STATUS task) — it runs independently of this modal.
-    setOrder((prev: any) => (prev ? { ...prev, status } : prev));
-    if (status === 'READY') await markReady(orderId!);
-    else if (status === 'IN_KITCHEN') await sendToKitchen(orderId!);
-    else if (status === 'CANCELLED') await cancelOrder(orderId!);
-    onChanged?.();
-    toast.success(status === 'READY' ? 'Order marked ready' : status === 'IN_KITCHEN' ? 'Sent to kitchen' : status === 'CANCELLED' ? 'Order cancelled' : 'Order updated');
-    setIsUpdating(false);
+    try {
+      if (status === 'READY') await markReady(orderId!);
+      else if (status === 'IN_KITCHEN') await sendToKitchen(orderId!);
+      else if (status === 'CANCELLED') await cancelOrder(orderId!);
+      setOrder((prev: any) => prev ? { ...prev, status } : prev);
+      onChanged?.();
+      toast.success(status === 'READY' ? 'Order marked ready' : status === 'IN_KITCHEN' ? 'Sent to kitchen' : 'Order updated');
+    } catch (error) { toast.error(error instanceof Error ? error.message : 'Could not save this change'); }
+    finally { setIsUpdating(false); }
   };
 
   const handleAssign = async (waiter: { id: string; name: string } | null) => {
     setIsUpdating(true);
     try {
-      const res = await fetch(`${API_URL}/api/orders/${orderId}/assign`, {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${getToken()}` },
-        body: JSON.stringify({ waiterId: waiter?.id ?? null, waiterName: waiter?.name ?? null }),
-      });
-      if (!res.ok) throw new Error();
+      await assignWaiter(orderId!, waiter?.id ?? null, waiter?.name ?? null);
       toast.success(waiter ? `Assigned to ${waiter.name}` : 'Waiter unassigned');
       setAssignOpen(false);
       // Reflect it locally too so an in-store order updates without a re-pull.
@@ -276,6 +281,12 @@ export function OrderDetailsModal({ orderId, onClose, useKDS, readOnly, onChange
   // Point of Sale toggle.
   const voidRequiresManagerApproval = branding?.pos?.voidRequiresManagerApproval ?? true;
   const isManager = session?.role === 'BRANCH_MANAGER' || session?.role === 'TENANT_ADMIN';
+  // Settings → Point of Sale → "Require marking orders ready before payment".
+  // Off lets a cashier collect payment the moment an order exists, without a
+  // separate Mark Ready/Send to Kitchen tap in between — PaymentModal still
+  // prints a KOT on success (see `sentToKitchen` below) so the kitchen isn't
+  // left out just because that step was skipped.
+  const posMarkReadyEnabled = branding?.pos?.posMarkReadyEnabled ?? true;
 
   const requestCancel = () => setCancelConfirmOpen(true);
   const confirmCancel = () => {
@@ -299,34 +310,40 @@ export function OrderDetailsModal({ orderId, onClose, useKDS, readOnly, onChange
   const busy = order?.__partial || isUpdating;
 
   const netAmount = order ? Number(order.netAmount ?? order.totalAmount ?? 0) : 0;
+  // This screen's own "Total" (below) is the order's cost before tax — tax
+  // depends on how the customer ends up paying (this tenant has separate
+  // cash/card rates), which isn't decided until Collect Payment is open, so
+  // showing a tax-inclusive guess here could quote a number that doesn't
+  // match what PaymentModal actually charges. `netAmount` (tax-inclusive)
+  // is still what's handed to PaymentModal below as its `orderTotal` — that
+  // fallback path genuinely needs the final gross amount, not this one.
+  const displayTotal = order ? Math.max(0, Number(order.totalAmount ?? 0) - Number(order.discountAmount ?? 0)) : 0;
 
   return (
-    <div className="fixed inset-0 z-[100] flex items-end sm:items-center justify-center">
-      <div className="fixed inset-0 bg-black/60 backdrop-blur-sm" onClick={onClose} />
-
-      <div className="relative w-full sm:max-w-[560px] bg-white sm:rounded-2xl rounded-t-2xl shadow-2xl overflow-hidden animate-in slide-in-from-bottom-full sm:zoom-in-95 duration-300 max-h-[92vh] flex flex-col">
+    <>
+      <Modal isOpen onClose={onClose} label="Order details" sheetOnMobile className="max-w-[560px]">
         {!order ? (
           <div className="flex items-center justify-center h-64">
-            <span className="material-symbols-outlined animate-spin text-[#94A3B8] text-3xl">progress_activity</span>
+            <Loader2 className="animate-spin text-ink-4 w-[30px] h-[30px]" />
           </div>
         ) : (
           <>
             {/* Header */}
-            <div className="p-5 border-b border-[#E2E8F0] flex items-start justify-between shrink-0">
+            <div className="p-5 border-b border-line flex items-start justify-between shrink-0">
               <div>
-                <div className="flex items-center gap-2 mb-1">
-                  <h2 className="text-[20px] font-bold text-[#0F172A] clash-display">#{order.tokenNumber || order.orderNumber}</h2>
+                <div className="flex flex-wrap items-center gap-2 mb-1">
+                  <h2 className="text-[20px] font-bold text-ink clash-display">#{order.tokenNumber || order.orderNumber}</h2>
                   <StatusBadge status={order.status} />
                   {order.createdAt && !isFinal && <TicketTimer createdAt={order.createdAt} />}
                 </div>
-                <p className="text-[13px] text-[#64748B] font-medium">
+                <p className="text-[13px] text-ink-3 font-medium">
                   {order.type === 'DINE_IN' ? 'Dine-In' : order.type === 'TAKEAWAY' ? 'Takeaway' : 'Delivery'}
                   {order.table?.label && ` · Table ${order.table.label}`}
                   {order.assignedWaiter?.name && ` · ${order.assignedWaiter.name}`}
                 </p>
               </div>
-              <button onClick={onClose} className="w-9 h-9 flex items-center justify-center rounded-full hover:bg-[#F1F5F9] text-[#64748B]">
-                <span className="material-symbols-outlined">close</span>
+              <button aria-label="Close order details" onClick={onClose} className="w-11 h-11 flex items-center justify-center rounded-full hover:bg-sunken text-ink-3">
+                <X className="w-[20px] h-[20px]" />
               </button>
             </div>
 
@@ -338,51 +355,51 @@ export function OrderDetailsModal({ orderId, onClose, useKDS, readOnly, onChange
                   const done = i <= stepIndex;
                   return (
                     <div key={step} className="flex items-center flex-1 last:flex-none">
-                      <div className={`w-2.5 h-2.5 rounded-full shrink-0 ${done ? 'bg-[var(--pos-primary)]' : 'bg-[#E2E8F0]'}`} />
-                      {i < STEPS.length - 1 && <div className={`h-0.5 flex-1 mx-1 ${i < stepIndex ? 'bg-[var(--pos-primary)]' : 'bg-[#E2E8F0]'}`} />}
+                      <div className={`w-2.5 h-2.5 rounded-full shrink-0 ${done ? 'bg-brand' : 'bg-hover'}`} />
+                      {i < STEPS.length - 1 && <div className={`h-0.5 flex-1 mx-1 ${i < stepIndex ? 'bg-brand' : 'bg-hover'}`} />}
                     </div>
                   );
                 })}
               </div>
             ) : (
               <div className="px-5 pt-4 shrink-0">
-                <div className="p-2.5 bg-rose-50 border border-rose-200 rounded-lg text-rose-700 text-[13px] font-bold flex items-center gap-2">
-                  <span className="material-symbols-outlined text-[16px]">cancel</span> Order Cancelled
+                <div className="p-2.5 bg-danger/10 border border-danger/25 rounded-lg text-danger text-[13px] font-bold flex items-center gap-2">
+                  <XCircle className="w-[16px] h-[16px]" /> Order Cancelled
                 </div>
               </div>
             )}
 
             {/* Items */}
-            <div className="flex-1 overflow-y-auto px-5 py-4 space-y-3">
+            <div className="flex-1 min-h-0 overflow-y-auto px-5 py-4 space-y-3">
               {order.__partial ? (
                 <div className="space-y-3 animate-pulse">
                   {[1, 2, 3].map(i => (
-                    <div key={i} className="h-10 bg-[#F1F5F9] rounded-lg" />
+                    <div key={i} className="h-10 bg-sunken rounded-lg" />
                   ))}
                 </div>
               ) : order.items.map((item: any) => (
-                <div key={item.id} className="flex items-start justify-between gap-3 pb-3 border-b border-[#F1F5F9] last:border-0">
+                <div key={item.id} className="flex items-start justify-between gap-3 pb-3 border-b border-line last:border-0">
                   <div className="flex-1 min-w-0">
-                    <p className="font-bold text-[#0F172A] text-[14px]">{item.quantity}x {item.item?.name || 'Item'}</p>
+                    <p className="font-bold text-ink text-[14px]">{item.quantity}x {item.item?.name || 'Item'}</p>
                     {item.options?.variation?.name && (
-                      <p className="text-[12px] text-[#64748B]">{item.options.variation.name}</p>
+                      <p className="text-[12px] text-ink-3">{item.options.variation.name}</p>
                     )}
                     {item.options?.addOns?.length > 0 && (
-                      <p className="text-[12px] text-[#64748B]">
+                      <p className="text-[12px] text-ink-3">
                         {item.options.addOns.map((a: any) => a.price ? `+${a.name} (${formatPKR(a.price)})` : `+${a.name}`).join(', ')}
                       </p>
                     )}
-                    {item.notes && <p className="text-[12px] text-[#94A3B8] italic">"{item.notes}"</p>}
+                    {item.notes && <p className="text-[12px] text-ink-4 italic">"{item.notes}"</p>}
                   </div>
                   <div className="flex items-center gap-3 shrink-0">
-                    <span className="font-bold text-[#0F172A] text-[14px]">{formatPKR(item.subtotal)}</span>
+                    <span className="font-bold text-ink text-[14px]">{formatPKR(item.subtotal)}</span>
                     {canAct && !viewMode && (
                       <button
                         onClick={() => setVoidState({ isOpen: true, item: { ...item, orderId: order.id, itemName: item.item?.name } })}
-                        className="w-8 h-8 flex items-center justify-center rounded-full hover:bg-rose-50 text-rose-500"
+                        className="w-11 h-11 flex items-center justify-center rounded-full hover:bg-danger/10 text-danger"
                         title="Remove item"
                       >
-                        <span className="material-symbols-outlined text-[18px]">delete_outline</span>
+                        <Trash2 className="w-[18px] h-[18px]" />
                       </button>
                     )}
                   </div>
@@ -391,27 +408,27 @@ export function OrderDetailsModal({ orderId, onClose, useKDS, readOnly, onChange
             </div>
 
             {/* Total */}
-            <div className="px-5 py-3 border-t border-[#E2E8F0] flex items-center justify-between shrink-0 bg-[#F8FAFC]">
-              <span className="text-[13px] font-bold text-[#64748B] uppercase tracking-wide">Total</span>
-              <span className="text-[20px] font-bold text-[#0F172A] clash-display">{formatPKR(netAmount)}</span>
+            <div className="px-5 py-3 border-t border-line flex items-center justify-between shrink-0 bg-canvas">
+              <span className="text-[13px] font-bold text-ink-3 uppercase tracking-wide">Total</span>
+              <span className="text-[20px] font-bold text-ink clash-display">{formatPKR(displayTotal)}</span>
             </div>
 
             {/* Actions */}
-            <div className="p-4 border-t border-[#E2E8F0] shrink-0 space-y-2">
+            <div className="p-4 border-t border-line shrink-0 space-y-2">
               {canAct && (
                 // Spec Part 11 — View Mode keeps the non-financial actions
                 // (assign waiter, reprint KOT) but drops "Add Item".
                 <div className={`grid ${viewMode ? 'grid-cols-2' : 'grid-cols-3'} gap-2`}>
                   {!viewMode && (
-                    <button onClick={handleAddItem} className="h-11 rounded-xl border border-[#CBD5E1] bg-white text-[#0F172A] font-bold text-[12px] flex flex-col items-center justify-center gap-0.5 hover:bg-[#F1F5F9] transition-colors">
-                      <span className="material-symbols-outlined text-[18px]">add_circle</span> Add Item
+                    <button onClick={handleAddItem} className="h-11 rounded-xl border border-line-strong bg-white text-ink font-bold text-[12px] flex flex-col items-center justify-center gap-0.5 hover:bg-sunken transition-colors">
+                      <PlusCircle className="w-[18px] h-[18px]" /> Add Item
                     </button>
                   )}
-                  <button onClick={() => setAssignOpen(true)} className="h-11 rounded-xl border border-[#CBD5E1] bg-white text-[#0F172A] font-bold text-[12px] flex flex-col items-center justify-center gap-0.5 hover:bg-[#F1F5F9] transition-colors">
-                    <span className="material-symbols-outlined text-[18px]">person_add</span> Waiter
+                  <button onClick={() => setAssignOpen(true)} className="h-11 rounded-xl border border-line-strong bg-white text-ink font-bold text-[12px] flex flex-col items-center justify-center gap-0.5 hover:bg-sunken transition-colors">
+                    <UserPlus className="w-[18px] h-[18px]" /> Waiter
                   </button>
-                  <button onClick={handleReprintKOT} className="h-11 rounded-xl border border-[#CBD5E1] bg-white text-[#0F172A] font-bold text-[12px] flex flex-col items-center justify-center gap-0.5 hover:bg-[#F1F5F9] transition-colors">
-                    <span className="material-symbols-outlined text-[18px]">receipt_long</span> KOT
+                  <button onClick={handleReprintKOT} className="h-11 rounded-xl border border-line-strong bg-white text-ink font-bold text-[12px] flex flex-col items-center justify-center gap-0.5 hover:bg-sunken transition-colors">
+                    <ReceiptText className="w-[18px] h-[18px]" /> KOT
                   </button>
                 </div>
               )}
@@ -423,7 +440,7 @@ export function OrderDetailsModal({ orderId, onClose, useKDS, readOnly, onChange
                     <button
                       onClick={requestCancel}
                       disabled={busy}
-                      className="h-12 px-4 rounded-xl border border-rose-200 bg-rose-50 text-rose-600 font-bold text-[13px] hover:bg-rose-100 transition-colors disabled:opacity-50"
+                      className="h-12 px-4 rounded-xl border border-danger/25 bg-danger/10 text-danger font-bold text-[13px] hover:bg-danger/15 transition-colors disabled:opacity-50"
                     >
                       Cancel Order
                     </button>
@@ -432,12 +449,12 @@ export function OrderDetailsModal({ orderId, onClose, useKDS, readOnly, onChange
                   {isReady && viewMode ? (
                     <button
                       onClick={() => { router.push('/pos/shift/open'); }}
-                      className="flex-1 h-12 rounded-xl font-bold text-[13px] border border-sky-200 bg-sky-50 text-sky-700 hover:bg-sky-100 transition-colors flex flex-col items-center justify-center leading-tight"
+                      className="flex-1 h-12 rounded-xl font-bold text-[13px] border border-info/25 bg-info/10 text-info hover:bg-info/15 transition-colors flex flex-col items-center justify-center leading-tight"
                     >
                       Open a shift to take payment
-                      <span className="text-[10px] font-medium text-sky-500">You’re in view-only mode</span>
+                      <span className="text-[10px] font-medium text-info/70">You’re in view-only mode</span>
                     </button>
-                  ) : isReady ? (
+                  ) : isReady || (!posMarkReadyEnabled && (isPending || isInKitchen)) ? (
                     <button
                       onClick={() => setIsPaymentOpen(true)}
                       disabled={busy}
@@ -457,7 +474,7 @@ export function OrderDetailsModal({ orderId, onClose, useKDS, readOnly, onChange
                     </button>
                   ) : isInKitchen ? (
                     useKDS ? (
-                      <button disabled className="flex-1 h-12 rounded-xl font-bold text-[#94A3B8] text-[14px] bg-[#F1F5F9] cursor-not-allowed">
+                      <button disabled className="flex-1 h-12 rounded-xl font-bold text-ink-4 text-[14px] bg-sunken cursor-not-allowed">
                         In Kitchen (KDS)…
                       </button>
                     ) : (
@@ -476,26 +493,23 @@ export function OrderDetailsModal({ orderId, onClose, useKDS, readOnly, onChange
             </div>
           </>
         )}
-      </div>
+      </Modal>
 
       {/* Assign waiter sheet */}
       {assignOpen && (
-        <div className="fixed inset-0 z-[110] flex items-end sm:items-center justify-center">
-          <div className="fixed inset-0 bg-black/50" onClick={() => setAssignOpen(false)} />
-          <div className="relative w-full sm:max-w-[360px] bg-white sm:rounded-2xl rounded-t-2xl shadow-2xl p-5 max-h-[70vh] overflow-y-auto">
-            <h3 className="font-bold text-[16px] text-[#0F172A] mb-4">Assign Waiter</h3>
+        <Modal isOpen onClose={() => setAssignOpen(false)} label="Assign waiter" sheetOnMobile className="max-w-[440px] p-5 overflow-y-auto">
+            <h3 className="font-bold text-[16px] text-ink mb-4">Assign Waiter</h3>
             <div className="space-y-1.5">
-              <button onClick={() => handleAssign(null)} className="w-full text-left px-3 py-2.5 rounded-lg hover:bg-[#F1F5F9] text-[#64748B] font-medium text-[14px]">
+              <button onClick={() => handleAssign(null)} className="w-full text-left px-3 py-2.5 rounded-lg hover:bg-sunken text-ink-3 font-medium text-[14px]">
                 Unassigned
               </button>
               {waiters.map((w: any) => (
-                <button key={w.id} onClick={() => handleAssign(w)} className="w-full text-left px-3 py-2.5 rounded-lg hover:bg-[#F1F5F9] text-[#0F172A] font-bold text-[14px]">
+                <button key={w.id} onClick={() => handleAssign(w)} className="w-full text-left px-3 py-2.5 rounded-lg hover:bg-sunken text-ink font-bold text-[14px]">
                   {w.name}
                 </button>
               ))}
             </div>
-          </div>
-        </div>
+        </Modal>
       )}
 
       {voidState.isOpen && (
@@ -519,6 +533,7 @@ export function OrderDetailsModal({ orderId, onClose, useKDS, readOnly, onChange
           tableLabel={order.table?.label}
           tableId={order.tableId ?? undefined}
           customerId={order.customerId ?? null}
+          sentToKitchen={order.status !== 'PENDING'}
           onClose={() => setIsPaymentOpen(false)}
           onSuccess={() => { setIsPaymentOpen(false); refreshAfterChange(); onClose(); }}
         />
@@ -541,6 +556,6 @@ export function OrderDetailsModal({ orderId, onClose, useKDS, readOnly, onChange
           onSuccess={() => { setCancelPinOpen(false); updateStatus('CANCELLED'); }}
         />
       )}
-    </div>
+    </>
   );
 }

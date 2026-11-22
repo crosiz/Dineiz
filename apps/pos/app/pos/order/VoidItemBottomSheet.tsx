@@ -1,10 +1,13 @@
 'use client'
 
+import { Modal } from '@/components/ui/Modal';
 import React, { useState } from 'react';
 import { getPosSession, getToken } from '@/lib/pos-session';
 import { toast } from 'sonner';
 import { AdminPinModal } from '@/components/AdminPinModal';
 import { useBrandingStore } from '@/lib/branding-store';
+import { API_URL } from '@/lib/api';
+import { Minus, Plus } from 'lucide-react';
 
 interface VoidItemBottomSheetProps {
   isOpen: boolean;
@@ -72,7 +75,7 @@ export function VoidItemBottomSheet({
     
     setIsSubmitting(true);
     try {
-      const res = await fetch(`${process.env.NEXT_PUBLIC_API_URL || 'http://localhost:3001'}/api/pos/void-requests`, {
+      const res = await fetch(`${API_URL}/api/pos/void-requests`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -109,7 +112,7 @@ export function VoidItemBottomSheet({
     const finalReason = reason === 'Other' ? otherReason : reason;
 
     try {
-      const res = await fetch(`${process.env.NEXT_PUBLIC_API_URL || 'http://localhost:3001'}/api/orders/${item.orderId}/items/${item.id}`, {
+      const res = await fetch(`${API_URL}/api/orders/${item.orderId}/items/${item.id}`, {
         method: 'DELETE',
         headers: {
           'Content-Type': 'application/json',
@@ -164,54 +167,48 @@ export function VoidItemBottomSheet({
 
   return (
     <>
-      {/* z-[110], not z-[100]: OrderDetailsModal renders this as its own
-          child at that same z-[100], which only "worked" because this
-          happens to be a later DOM sibling — no real stacking guarantee.
-          110 matches the tier OrderDetailsModal already uses for its other
-          nested overlay (the inline assign-waiter sheet). */}
-      <div className="fixed inset-0 z-[110] flex items-end justify-center pointer-events-auto sm:items-center">
-        {/* Backdrop */}
-        <div className="fixed inset-0 bg-black/60 backdrop-blur-sm" onClick={onClose} />
-
-        {/* Modal/Sheet */}
-        <div className="relative w-full max-w-[500px] bg-white sm:rounded-2xl rounded-t-2xl shadow-2xl overflow-hidden animate-in slide-in-from-bottom-full sm:zoom-in-95 duration-300 max-h-[90vh] flex flex-col">
-          <div className="p-6 overflow-y-auto">
-            <h2 className="text-[20px] font-bold text-[#0F172A] mb-1">Remove Sent Item</h2>
-            <p className="text-[14px] text-[#64748B] mb-6">
+      <Modal isOpen onClose={isSubmitting ? undefined : onClose} label="Remove sent item" sheetOnMobile className="max-w-[500px]">
+          {/* flex-1 min-h-0 overflow-y-auto here, not on the whole card body
+              — the Cancel/Remove buttons used to live inside this same
+              scroll region and could scroll out of view on a short
+              viewport instead of staying reachable as a pinned footer. */}
+          <div className="p-6 overflow-y-auto flex-1 min-h-0">
+            <h2 className="text-[20px] font-bold text-ink mb-1">Remove Sent Item</h2>
+            <p className="text-[14px] text-ink-3 mb-6">
               This item has already been sent to the kitchen. Why are you removing it?
             </p>
 
-            <div className="bg-[#F8FAFC] border border-[#E2E8F0] p-4 rounded-xl mb-6">
-              <h4 className="font-bold text-[#0F172A]">{item.itemName || item.item?.name}</h4>
-              <p className="text-sm text-[#64748B]">Total Quantity: {item.quantity}</p>
+            <div className="bg-canvas border border-line p-4 rounded-xl mb-6">
+              <h4 className="font-bold text-ink">{item.itemName || item.item?.name}</h4>
+              <p className="text-sm text-ink-3">Total Quantity: {item.quantity}</p>
             </div>
 
             <div className="mb-6">
-              <label className="block text-sm font-bold text-[#0F172A] mb-2">Quantity to Remove</label>
+              <label className="block text-sm font-bold text-ink mb-2">Quantity to Remove</label>
               <div className="flex items-center gap-3">
                 <button
                   onClick={() => setQuantityToVoid(Math.max(1, quantityToVoid - 1))}
                   disabled={quantityToVoid <= 1}
-                  className="w-10 h-10 rounded-xl border border-[#CBD5E1] flex items-center justify-center text-[#0F172A] disabled:opacity-50"
+                  className="w-11 h-11 rounded-xl border border-line-strong flex items-center justify-center text-ink disabled:opacity-50"
                 >
-                  <span className="material-symbols-outlined">remove</span>
+                  <Minus className="w-[20px] h-[20px]" />
                 </button>
                 <span className="font-bold text-xl w-8 text-center">{quantityToVoid}</span>
                 <button
                   onClick={() => setQuantityToVoid(Math.min(item.quantity, quantityToVoid + 1))}
                   disabled={quantityToVoid >= item.quantity}
-                  className="w-10 h-10 rounded-xl border border-[#CBD5E1] flex items-center justify-center text-[#0F172A] disabled:opacity-50"
+                  className="w-11 h-11 rounded-xl border border-line-strong flex items-center justify-center text-ink disabled:opacity-50"
                 >
-                  <span className="material-symbols-outlined">add</span>
+                  <Plus className="w-[20px] h-[20px]" />
                 </button>
               </div>
             </div>
 
             <div className="mb-6">
-              <label className="block text-sm font-bold text-[#0F172A] mb-3">Reason</label>
+              <label className="block text-sm font-bold text-ink mb-3">Reason</label>
               <div className="space-y-3">
                 {reasons.map((r) => (
-                  <label key={r} className="flex items-center gap-3 cursor-pointer">
+                  <label key={r} className="flex min-h-11 items-center gap-3 cursor-pointer">
                     <input
                       type="radio"
                       name="voidReason"
@@ -220,10 +217,10 @@ export function VoidItemBottomSheet({
                       onChange={() => setReason(r)}
                       className="w-4 h-4 text-orange-500 border-slate-300 focus:ring-orange-500"
                     />
-                    <span className="text-sm text-[#334155] font-medium">{r}</span>
+                    <span className="text-sm text-ink-2 font-medium">{r}</span>
                   </label>
                 ))}
-                <label className="flex items-center gap-3 cursor-pointer">
+                <label className="flex min-h-11 items-center gap-3 cursor-pointer">
                   <input
                     type="radio"
                     name="voidReason"
@@ -232,7 +229,7 @@ export function VoidItemBottomSheet({
                     onChange={() => setReason('Other')}
                     className="w-4 h-4 text-orange-500 border-slate-300 focus:ring-orange-500"
                   />
-                  <span className="text-sm text-[#334155] font-medium">Other</span>
+                  <span className="text-sm text-ink-2 font-medium">Other</span>
                 </label>
               </div>
               
@@ -241,17 +238,21 @@ export function VoidItemBottomSheet({
                   value={otherReason}
                   onChange={(e) => setOtherReason(e.target.value)}
                   placeholder="Please specify..."
-                  className="mt-3 w-full border border-[#CBD5E1] rounded-xl p-3 text-sm focus:outline-none focus:ring-2 focus:ring-orange-500"
+                  className="mt-3 w-full border border-line-strong rounded-xl p-3 text-sm focus:outline-none focus:ring-2 focus:ring-orange-500"
                   rows={3}
                 />
               )}
             </div>
+          </div>
 
-            <div className="flex gap-3 mt-8">
+          {/* Pinned footer — outside the scroll region above so these
+              buttons are always reachable, not just whenever the content
+              happens to fit. */}
+          <div className="flex flex-wrap gap-3 p-4 pt-4 shrink-0 border-t border-line">
               <button
                 onClick={onClose}
                 disabled={isSubmitting}
-                className="flex-1 py-3 bg-white text-[#64748B] font-bold text-[14px] rounded-xl border border-[#CBD5E1] hover:bg-[#F8FAFC] active:scale-95 transition-all"
+                className="flex-1 py-3 bg-white text-ink-3 font-bold text-[14px] rounded-xl border border-line-strong hover:bg-canvas active:scale-95 transition-all"
               >
                 Cancel
               </button>
@@ -283,10 +284,8 @@ export function VoidItemBottomSheet({
                   {isSubmitting ? 'Processing...' : 'Remove Item'}
                 </button>
               )}
-            </div>
           </div>
-        </div>
-      </div>
+      </Modal>
 
       {isPinModalOpen && (
         <AdminPinModal

@@ -1,6 +1,7 @@
 'use client';
 
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
+import { formatElapsed } from '@/lib/time';
 
 export type TableStatus =
   | 'FREE'
@@ -29,50 +30,51 @@ export interface PremiumTableProps {
   style?: React.CSSProperties;
 }
 
-const STATUS_CONFIG: Record<
-  string,
-  {
-    border: string;
-    boxShadow: string;
-    pulseBoxShadow: string;
-    timerColor: string;
-  }
-> = {
+// One table on the floor plan.
+//
+// It was drawn with a glowing coloured outline (a 14-24px coloured box-shadow
+// per status), a white-to-grey gradient surface, grey dots for chairs, and a
+// red outline that pulsed forever on every occupied table — which on a busy
+// floor meant half the screen throbbing. Now: a flat surface in the status
+// colour (the same palette as Home's table grid, lib/table-tone.ts), short
+// seat bars around it, and the one number that matters on an occupied table,
+// how long it's been sat.
+
+const STATUS: Record<string, { surface: string; label: string; sub: string; seat: string; caption: (mins: string, cap: number) => string }> = {
   FREE: {
-    border: '2px solid rgba(16,185,129,0.65)',
-    boxShadow:
-      '0 0 0 1px rgba(16,185,129,0.15), 0 0 14px rgba(16,185,129,0.12), inset 0 1px 0 rgba(255,255,255,0.6)',
-    pulseBoxShadow: '',
-    timerColor: 'rgba(16,185,129,0.95)',
+    surface: 'bg-surface border-line-strong',
+    label: 'text-ink',
+    sub: 'text-ink-3',
+    seat: 'bg-line-strong',
+    caption: (_m, cap) => `${cap} seats`,
   },
   OCCUPIED: {
-    border: '2px solid rgba(239,68,68,0.75)',
-    boxShadow:
-      '0 0 0 1px rgba(239,68,68,0.2), 0 0 18px rgba(239,68,68,0.18), inset 0 1px 0 rgba(255,255,255,0.6)',
-    pulseBoxShadow:
-      '0 0 0 1px rgba(239,68,68,0.35), 0 0 24px rgba(239,68,68,0.22), inset 0 1px 0 rgba(255,255,255,0.6)',
-    timerColor: 'rgba(239,68,68,0.95)',
+    surface: 'bg-surface border-info/60',
+    label: 'text-ink',
+    sub: 'text-ink-3',
+    seat: 'bg-info/20',
+    caption: (m) => m ? `Occupied · ${m}` : 'Occupied',
   },
   BILL_REQUESTED: {
-    border: '2px solid rgba(59,130,246,0.75)',
-    boxShadow:
-      '0 0 0 1px rgba(59,130,246,0.2), 0 0 16px rgba(59,130,246,0.15), inset 0 1px 0 rgba(255,255,255,0.6)',
-    pulseBoxShadow: '',
-    timerColor: 'rgba(59,130,246,0.95)',
+    surface: 'bg-surface border-brand/70',
+    label: 'text-brand-strong',
+    sub: 'text-brand-strong/80',
+    seat: 'bg-brand/40',
+    caption: (m) => (m ? `Bill · ${m}` : 'Bill'),
   },
   RESERVED: {
-    border: '2px solid rgba(139,92,246,0.7)',
-    boxShadow:
-      '0 0 0 1px rgba(139,92,246,0.18), 0 0 14px rgba(139,92,246,0.12), inset 0 1px 0 rgba(255,255,255,0.6)',
-    pulseBoxShadow: '',
-    timerColor: 'rgba(139,92,246,0.95)',
+    surface: 'bg-special/10 border-special/60',
+    label: 'text-special',
+    sub: 'text-special/80',
+    seat: 'bg-special/35',
+    caption: () => 'Reserved',
   },
   DIRTY: {
-    border: '2px solid rgba(245,158,11,0.7)',
-    boxShadow:
-      '0 0 0 1px rgba(245,158,11,0.18), 0 0 14px rgba(245,158,11,0.12), inset 0 1px 0 rgba(255,255,255,0.6)',
-    pulseBoxShadow: '',
-    timerColor: 'rgba(245,158,11,0.95)',
+    surface: 'bg-sunken border-line-strong border-dashed',
+    label: 'text-ink-3',
+    sub: 'text-ink-3',
+    seat: 'bg-line',
+    caption: () => 'To clean',
   },
 };
 
@@ -84,18 +86,28 @@ function normalizeStatus(status?: string): string {
   if (s === 'OCCUPIED') return 'OCCUPIED';
   if (s === 'RESERVED') return 'RESERVED';
   if (s === 'DIRTY') return 'DIRTY';
-  if (STATUS_CONFIG[s]) return s;
   return 'FREE';
 }
 
-function getTableDimensions(shape?: string, capacity: number = 4) {
+/**
+ * A table's drawn size, and the padding its chair decoration needs around it.
+ *
+ * Exported because the floor plan has to know the real extent of what it's
+ * laying out in order to fit a floor to the viewport.
+ *
+ * (x, y) is the table's TOP-LEFT. The wrapper this component renders is
+ * `CHAIR_PAD` larger on every side, and the caller offsets by that much.
+ */
+export const CHAIR_PAD = 20;
+
+export function getTableDimensions(shape?: string, capacity: number = 4) {
   const normShape = (shape || '').toLowerCase();
 
   if (normShape === 'round' || normShape === 'table_round') {
     return { width: 96, height: 96, borderRadius: '50%' };
   }
   if (normShape === 'long' || capacity >= 9) {
-    return { width: 180, height: 80, borderRadius: '10px' };
+    return { width: 180, height: 80, borderRadius: '12px' };
   }
   if (normShape === 'rectangle' || (capacity >= 5 && capacity <= 8)) {
     return { width: 130, height: 88, borderRadius: '12px' };
@@ -103,71 +115,47 @@ function getTableDimensions(shape?: string, capacity: number = 4) {
   return { width: 88, height: 88, borderRadius: '12px' };
 }
 
-interface ChairPosition {
+interface Seat {
   x: number;
   y: number;
+  /** h = a seat above/below the table (wide), v = beside it (tall), d = round table */
+  o: 'h' | 'v' | 'd';
 }
 
-function calculateChairs(capacity: number, shape: string, w: number, h: number): ChairPosition[] {
-  const chairs: ChairPosition[] = [];
-  const cap = Math.max(1, capacity);
+const SEAT_LONG = 22;
+const SEAT_SHORT = 10;
+const SEAT_GAP = 4;
+
+function calculateSeats(capacity: number, shape: string, w: number, h: number): Seat[] {
+  const seats: Seat[] = [];
+  const cap = Math.max(0, Math.min(20, Math.floor(capacity || 0)));
   const isRound = shape.toLowerCase() === 'round' || shape.toLowerCase() === 'table_round';
+  const P = CHAIR_PAD;
 
   if (isRound) {
-    const cx = 20 + w / 2;
-    const cy = 20 + h / 2;
-    const radius = w / 2 + 13;
-
+    const cx = P + w / 2;
+    const cy = P + h / 2;
+    const radius = w / 2 + SEAT_GAP + 4;
     for (let i = 0; i < cap; i++) {
-      const angle = (2 * Math.PI / cap) * i - Math.PI / 2;
-      chairs.push({
-        x: Math.round(cx + radius * Math.cos(angle) - 5),
-        y: Math.round(cy + radius * Math.sin(angle) - 5),
-      });
+      const angle = ((2 * Math.PI) / cap) * i - Math.PI / 2;
+      seats.push({ x: Math.round(cx + radius * Math.cos(angle) - 4), y: Math.round(cy + radius * Math.sin(angle) - 4), o: 'd' });
     }
-    return chairs;
+    return seats;
   }
 
-  let topBottomCount: number;
-  let sideCount: number;
-
-  if (cap <= 2) {
-    topBottomCount = 1;
-    sideCount = 0;
-  } else if (cap <= 4) {
-    topBottomCount = 1;
-    sideCount = 1;
-  } else {
-    sideCount = 1;
-    topBottomCount = Math.floor((cap - 2) / 2);
+  const sideCount = cap > 2 ? 2 : 0;
+  const topCount = Math.ceil((cap - sideCount) / 2);
+  const bottomCount = Math.floor((cap - sideCount) / 2);
+  for (const [count, y] of [[topCount, P - SEAT_GAP - SEAT_SHORT], [bottomCount, P + h + SEAT_GAP]]) {
+    for (let i = 0; i < count; i++) {
+      seats.push({ x: Math.round(P + w * (i + 1) / (count + 1) - SEAT_LONG / 2), y, o: 'h' });
+    }
   }
-
-  const topY = 20 - 13;
-  const bottomY = 20 + h + 3;
-  const leftX = 20 - 13;
-  const rightX = 20 + w + 3;
-
-  for (let i = 0; i < topBottomCount; i++) {
-    const xFraction = (i + 1) / (topBottomCount + 1);
-    chairs.push({ x: Math.round(20 + w * xFraction - 5), y: topY });
+  if (sideCount) {
+    seats.push({ x: P - SEAT_GAP - SEAT_SHORT, y: P + h / 2 - SEAT_LONG / 2, o: 'v' });
+    seats.push({ x: P + w + SEAT_GAP, y: P + h / 2 - SEAT_LONG / 2, o: 'v' });
   }
-
-  for (let i = 0; i < sideCount; i++) {
-    const yFraction = (i + 1) / (sideCount + 1);
-    chairs.push({ x: rightX, y: Math.round(20 + h * yFraction - 5) });
-  }
-
-  for (let i = 0; i < topBottomCount; i++) {
-    const xFraction = (i + 1) / (topBottomCount + 1);
-    chairs.push({ x: Math.round(20 + w * xFraction - 5), y: bottomY });
-  }
-
-  for (let i = 0; i < sideCount; i++) {
-    const yFraction = (i + 1) / (sideCount + 1);
-    chairs.push({ x: leftX, y: Math.round(20 + h * yFraction - 5) });
-  }
-
-  return chairs;
+  return seats.slice(0, cap);
 }
 
 export function PremiumTable({
@@ -181,164 +169,60 @@ export function PremiumTable({
   className = '',
   style = {},
 }: PremiumTableProps) {
-  const normStatus = normalizeStatus(status);
-  const isOccupied = normStatus === 'OCCUPIED';
-  const isBillRequested = normStatus === 'BILL_REQUESTED';
-  const showTimer = isOccupied || isBillRequested;
-  const statusStyle = STATUS_CONFIG[normStatus] || STATUS_CONFIG.FREE;
+  const norm = normalizeStatus(status);
+  const tone = STATUS[norm];
+  const timed = norm === 'OCCUPIED' || norm === 'BILL_REQUESTED';
 
   const { width, height, borderRadius } = getTableDimensions(shape, capacity);
-  const wrapperWidth = width + 40;
-  const wrapperHeight = height + 40;
 
-  const [elapsedTime, setElapsedTime] = useState<string>('');
-
+  const [, tick] = useState(0);
   useEffect(() => {
-    if (!showTimer) {
-      setElapsedTime('');
-      return;
-    }
+    if (!timed || !occupiedSince) return;
+    const h = setInterval(() => tick((n) => n + 1), 30_000);
+    return () => clearInterval(h);
+  }, [timed, occupiedSince]);
+  // Only a real timestamp: a table without one shows its seats, never a
+  // made-up duration.
+  const elapsed = timed && occupiedSince ? formatElapsed(occupiedSince as any) : '';
 
-    const computeTimer = () => {
-      if (!occupiedSince) {
-        // No real timestamp to compute from — show nothing rather than a
-        // fabricated duration (this used to hardcode "24m" for every table
-        // missing occupiedSince, which is actively misleading on a screen
-        // staff use to judge how long a table has been sitting).
-        setElapsedTime('');
-        return;
-      }
-      const startTime = typeof occupiedSince === 'string' ? new Date(occupiedSince).getTime() : new Date(occupiedSince).getTime();
-      const diffMs = Math.max(0, Date.now() - startTime);
-      const mins = Math.floor(diffMs / 60000);
-      if (mins < 60) {
-        setElapsedTime(`${mins}m`);
-      } else {
-        const hrs = Math.floor(mins / 60);
-        const remMins = mins % 60;
-        setElapsedTime(`${hrs}h ${remMins}m`);
-      }
-    };
-
-    computeTimer();
-    const interval = setInterval(computeTimer, 60000);
-    return () => clearInterval(interval);
-  }, [isOccupied, occupiedSince]);
-
-  const chairs = useMemo(
-    () => calculateChairs(capacity, shape, width, height),
-    [capacity, shape, width, height]
-  );
+  const seats = useMemo(() => calculateSeats(capacity, shape, width, height), [capacity, shape, width, height]);
 
   return (
     <div
+      data-testid="table-node"
       onClick={onClick}
-      style={{
-        width: `${wrapperWidth}px`,
-        height: `${wrapperHeight}px`,
-        position: 'relative',
-        userSelect: 'none',
-        ...style,
-      }}
-      className={`group cursor-pointer flex items-center justify-center ${className}`}
+      style={{ width: width + CHAIR_PAD * 2, height: height + CHAIR_PAD * 2, position: 'relative', userSelect: 'none', ...style }}
+      className={`group cursor-pointer rounded-xl focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand focus-visible:ring-offset-2 ${className}`}
+      role="button"
+      tabIndex={0}
+      aria-label={`Table ${label}, ${capacity} seats, ${norm.replace('_', ' ').toLowerCase()}`}
+      onKeyDown={e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); e.currentTarget.click(); } }}
     >
-      <style jsx>{`
-        @keyframes occupiedPulse {
-          0%, 100% {
-            box-shadow: 0 0 0 1px rgba(239, 68, 68, 0.2), 0 0 18px rgba(239, 68, 68, 0.18), inset 0 1px 0 rgba(255, 255, 255, 0.6);
-          }
-          50% {
-            box-shadow: 0 0 0 1px rgba(239, 68, 68, 0.35), 0 0 24px rgba(239, 68, 68, 0.3), inset 0 1px 0 rgba(255, 255, 255, 0.6);
-          }
-        }
-        .pulse-occupied {
-          animation: occupiedPulse 2s infinite ease-in-out;
-        }
-      `}</style>
-
-      {/* Perimeter Chairs */}
-      {chairs.map((chair, index) => (
-        <div
-          key={index}
+      {seats.map((s, i) => (
+        <span
+          key={i}
+          aria-hidden
+          className={`absolute rounded-[4px] border border-black/[0.06] shadow-[0_1px_1px_rgba(15,23,42,0.06)] ${tone.seat}`}
           style={{
-            position: 'absolute',
-            left: `${chair.x}px`,
-            top: `${chair.y}px`,
-            width: '10px',
-            height: '10px',
-            borderRadius: '50%',
-            backgroundColor: 'rgba(203, 213, 225, 0.8)',
-            border: '1px solid rgba(148, 163, 184, 0.6)',
-            pointerEvents: 'none',
+            left: s.x,
+            top: s.y,
+            width: s.o === 'h' ? SEAT_LONG : s.o === 'v' ? SEAT_SHORT : 8,
+            height: s.o === 'h' ? SEAT_SHORT : s.o === 'v' ? SEAT_LONG : 8,
           }}
         />
       ))}
 
-      {/* Light Table Surface */}
       <div
-        style={{
-          position: 'absolute',
-          left: '20px',
-          top: '20px',
-          width: `${width}px`,
-          height: `${height}px`,
-          borderRadius,
-          background: 'linear-gradient(145deg, #FFFFFF 0%, #F8FAFC 100%)',
-          border: statusStyle.border,
-          boxShadow: statusStyle.boxShadow,
-          transition: 'border-color 0.4s ease, box-shadow 0.4s ease',
-        }}
-        className={`flex flex-col items-center justify-center text-center p-1 relative z-10 ${
-          isOccupied ? 'pulse-occupied' : ''
-        } ${
-          isSelected
-            ? 'ring-2 ring-amber-500 ring-offset-2 ring-offset-slate-100 scale-[1.02]'
-            : ''
+        style={{ left: CHAIR_PAD, top: CHAIR_PAD, width, height, borderRadius }}
+        className={`absolute z-10 flex flex-col items-center justify-center text-center border-[1.5px] shadow-[0_3px_0_0_rgba(148,163,184,0.18),0_5px_8px_-5px_rgba(15,23,42,0.12)] transition-[transform,box-shadow] duration-150 group-hover:shadow-[0_4px_14px_rgba(15,23,42,0.10)] ${tone.surface} ${
+          isSelected ? 'ring-2 ring-ink ring-offset-2 ring-offset-canvas' : ''
         }`}
       >
-        {/* Table Number */}
-        <span
-          style={{
-            fontFamily: 'Inter, sans-serif',
-            fontWeight: 700,
-            fontSize: '15px',
-            color: 'rgba(15, 23, 42, 0.95)',
-            letterSpacing: '-0.01em',
-            lineHeight: 1.1,
-          }}
-        >
-          {label}
+        {timed && <span aria-hidden className={`absolute top-3 h-1 w-5 rounded-full ${norm === 'BILL_REQUESTED' ? 'bg-brand' : 'bg-info'}`} />}
+        <span className={`text-[21px] font-semibold leading-none tracking-tight ${tone.label}`}>{label}</span>
+        <span className={`mt-1.5 text-[10px] font-medium leading-none tabular-nums ${tone.sub}`}>
+          {tone.caption(elapsed, capacity)}
         </span>
-
-        {/* Seat Count */}
-        <span
-          style={{
-            fontFamily: 'Inter, sans-serif',
-            fontWeight: 400,
-            fontSize: '10px',
-            color: 'rgba(100, 116, 139, 0.85)',
-            marginTop: '2px',
-            lineHeight: 1,
-          }}
-        >
-          {capacity} seats
-        </span>
-
-        {/* Timer for OCCUPIED and BILL_REQUESTED Tables */}
-        {showTimer && elapsedTime && (
-          <span
-            style={{
-              fontFamily: 'Inter, sans-serif',
-              fontWeight: 600,
-              fontSize: '10px',
-              color: statusStyle.timerColor,
-              marginTop: '2px',
-              lineHeight: 1,
-            }}
-          >
-            {elapsedTime}
-          </span>
-        )}
       </div>
     </div>
   );

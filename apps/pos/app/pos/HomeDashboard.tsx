@@ -1,5 +1,6 @@
 'use client';
 
+import { useBrandingStore } from '@/lib/branding-store';
 import { useState, useEffect, useMemo } from 'react';
 import { useCartStore } from '@/lib/store';
 import { useRouter } from 'next/navigation';
@@ -9,36 +10,149 @@ import { useSocket } from '@/contexts/SocketContext';
 import { formatPKR } from '@/lib/utils';
 import { useShiftStats } from '@/hooks/useShiftStats';
 import { useViews } from '@/lib/core/views';
-import { StatusBadge, TicketTimer } from '@/components/OrderStatusBadge';
+import { markServed } from '@/lib/core/commands';
+import { isShiftPendingOpen, resolveShiftId } from '@/lib/offline-shift';
+import { OrderTypeBadge } from '@/components/OrderStatusBadge';
+import { TicketCard, type TicketLine } from '@/components/orders/TicketCard';
+import { formatAgo, formatElapsed, minutesSince } from '@/lib/time';
+import { TABLE_TONE } from '@/lib/table-tone';
+import type { ReactNode } from 'react';
 import { useLiveQuery } from 'dexie-react-hooks';
 import { getDB } from '@/lib/db';
-import { getUnsyncedSummary, kickOutbox, type UnsyncedSummary } from '@/lib/core/outbox';
+import { useSyncSummary } from '@/hooks/useSyncSummary';
+import { useShiftActions } from '@/lib/shift-actions';
 import { toast } from 'sonner';
 import { OrderDetailsModal } from './OrderDetailsModal';
+import { ServiceIllustration } from '@/components/ServiceIllustration';
 import { isViewMode } from '@/lib/view-mode';
+import { API_URL } from '@/lib/api';
+import {
+  AlertCircle, Armchair, ArrowRight, Banknote, BellRing, Clock, Coffee, LogOut, Pause, Wallet,
+  type LucideIcon,
+} from 'lucide-react';
+
+// Home is the cashier's starting point, not a report. Top to bottom it answers
+// "how do I start an order", "what needs me right now", "what's in progress",
+// then, on the right, "how is my shift going" and "which tables are busy".
+//
+// Type scale on this screen: 12 (meta), 14 (body, buttons), 16 (titles, row
+// headlines), 20 (money). Every control is at least 44px tall.
 
 // How long a ticket can sit in PENDING/IN_KITCHEN before it's worth
 // surfacing on Home — matches the "rush" framing already used for KDS
 // (kds/page.tsx's default rushThreshold).
 const AGING_TICKET_MINUTES = 20;
 
-const API_URL = process.env.NEXT_PUBLIC_API_URL ?? 'http://localhost:3001';
+const ACTIVE_STATUSES = ['PENDING', 'IN_KITCHEN', 'READY', 'SERVED'];
+
+// An order's live lines, identical ones merged, for the compact ticket.
+function viewLines(order: any): TicketLine[] {
+  const merged = new Map<string, TicketLine>();
+  for (const it of order?.items ?? []) {
+    if (it?.voided) continue;
+    const name = it?.itemName ?? it?.name ?? 'Item';
+    const key = [name, it?.variationName ?? '', it?.note ?? ''].join('|');
+    const qty = Number(it?.qty ?? it?.quantity ?? 1);
+    const existing = merged.get(key);
+    if (existing) existing.qty += qty;
+    else merged.set(key, { qty, name, note: it?.note ?? null, modifiers: it?.variationName ?? null });
+  }
+  return Array.from(merged.values());
+}
+
+const TONE = {
+  warn: 'bg-warn/15 text-warn',
+  danger: 'bg-danger/10 text-danger',
+  ok: 'bg-ok/10 text-ok',
+  brand: 'bg-brand/10 text-brand',
+} as const;
+
+function SectionTitle({ children, count, action }: { children: ReactNode; count?: number; action?: ReactNode }) {
+  return (
+    <div className="flex items-center justify-between gap-3 mb-3 min-h-11">
+      <h2 className="text-[16px] font-semibold text-ink">
+        {children}
+        {!!count && <span className="ml-2 text-[14px] font-medium text-ink-3 tabular-nums">{count}</span>}
+      </h2>
+      {action}
+    </div>
+  );
+}
+
+function LinkButton({ children, onClick }: { children: ReactNode; onClick: () => void }) {
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      className="h-11 -mr-3 px-3 rounded-lg inline-flex items-center gap-1 text-[14px] font-semibold text-brand hover:bg-brand/5 hover:text-brand-strong"
+    >
+      {children} <ArrowRight className="w-4 h-4" />
+    </button>
+  );
+}
+
+/** One thing that needs the person at the till, with the one button that deals with it. */
+function TaskRow({
+  tone, Icon, title, detail, action, onOpen,
+}: {
+  tone: keyof typeof TONE;
+  Icon: LucideIcon;
+  title: ReactNode;
+  detail: ReactNode;
+  action: { label: string; onClick: () => void; primary?: boolean };
+  onOpen?: () => void;
+}) {
+  return (
+    // Phones put the button on its own line: beside the text it squeezed the
+    // title to "#I-1909-0…" and wrapped "ready 1m ago" over three lines.
+    <div className="px-4 py-3 flex flex-col sm:flex-row sm:items-center gap-3 min-h-[68px]">
+      <button
+        type="button"
+        onClick={onOpen ?? action.onClick}
+        className="min-w-0 flex-1 flex items-center gap-3 text-left"
+      >
+        <span className={`w-10 h-10 rounded-lg grid place-items-center shrink-0 ${TONE[tone]}`}>
+          <Icon className="w-5 h-5" strokeWidth={2.25} />
+        </span>
+        <span className="min-w-0">
+          <span className="block text-[16px] font-semibold text-ink truncate">{title}</span>
+          <span className="mt-0.5 flex items-center gap-2 text-[12px] text-ink-3 min-w-0 whitespace-nowrap overflow-hidden">{detail}</span>
+        </span>
+      </button>
+      <button
+        type="button"
+        onClick={action.onClick}
+        className={`h-11 px-4 w-full sm:w-auto rounded-lg text-[14px] font-semibold whitespace-nowrap shrink-0 transition-colors ${
+          action.primary
+            ? 'bg-brand text-on-brand hover:bg-brand-strong'
+            : 'bg-surface border border-line-strong text-ink hover:bg-sunken'
+        }`}
+      >
+        {action.label}
+      </button>
+    </div>
+  );
+}
 
 export default function HomeDashboard() {
   const router = useRouter();
   const session = useCartStore((s) => s.session);
-  const cart = useCartStore((s) => s.cart);
   const [isMounted, setIsMounted] = useState(false);
   const { posSocket } = useSocket();
+  const askShift = useShiftActions((s) => s.ask);
 
-  // Search input on home screen
-  const [homeSearch, setHomeSearch] = useState('');
-
+  // Phones stack both columns in one long scroll — fine with a handful of
+  // orders, but punching several in a row pushes the shift card and the
+  // whole table grid a full screen-height down, every time. Desktop has the
+  // room for both side by side (unchanged below); a phone gets a segmented
+  // switch instead so "how's my shift / which tables are free" is always one
+  // tap away, not a scroll away. Always defaults back to Orders — that's the
+  // screen open for most of a shift.
+  const [mobileTab, setMobileTab] = useState<'orders' | 'shift'>('orders');
   const [detailsOrderId, setDetailsOrderId] = useState<string | null>(null);
-  // The full order object from the list the cashier already has on screen —
-  // passed to OrderDetailsModal as initialOrder so it paints instantly
-  // instead of blocking on a fresh GET /api/orders/:id every time a card is
-  // tapped.
+  // The full order object from the list already on screen — passed to
+  // OrderDetailsModal as initialOrder so it paints instantly instead of
+  // blocking on a fresh GET /api/orders/:id every time a card is tapped.
   const [detailsOrder, setDetailsOrderState] = useState<any>(null);
   const openOrderDetails = (order: any) => {
     setDetailsOrderId(order.id);
@@ -46,70 +160,60 @@ export default function HomeDashboard() {
   };
   // Same master-switch semantics as TicketsDashboard: the tenant-wide toggle
   // must be able to turn KDS off everywhere on its own.
-  const [useKDS] = useState<boolean>(() => {
-    try {
-      const tenantWide = JSON.parse(localStorage.getItem('pos_tenant_settings') || '{}')?.kitchen?.useKDS ?? false;
-      const branchLevel = JSON.parse(localStorage.getItem('pos_branding') || '{}')?.branchKdsEnabled ?? false;
-      return tenantWide && branchLevel;
-    } catch {}
-    return false;
-  });
+  const useKDS = useBrandingStore(s => !!s.branding.kitchen?.useKDS && s.branding.branchKdsEnabled !== false);
 
-  // Phase 2: reads directly from the shared event-derived store instead of
-  // fetching — populated by lib/core/views.ts's refreshOrders (bootstrap +
-  // socket-driven, see POSLayout.tsx) merged with anything this terminal
-  // created locally this session. No loading state, no per-screen fetch.
-  const ACTIVE_STATUSES = ['PENDING', 'IN_KITCHEN', 'READY', 'SERVED'];
-  const activeOrders = useViews((s) =>
-    Object.values(s.orders)
-      .filter((o) => ACTIVE_STATUSES.includes(o.status))
-      .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime())
+  // Read from the shared event-derived store (lib/core/views.ts) — no fetch,
+  // no loading state. Select the RAW maps and derive with useMemo: a selector
+  // that builds a new array re-renders on every store notification.
+  const ordersMap = useViews((s) => s.orders);
+  const tablesMap = useViews((s) => s.tables);
+
+  const activeOrders = useMemo(
+    () =>
+      Object.values(ordersMap)
+        .filter((o) => ACTIVE_STATUSES.includes(o.status))
+        .sort((a, b) => new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime()),
+    [ordersMap],
   );
-  // Phase 2: table view is the same shared store ClientTableMap now reads
-  // from too (see lib/core/views.ts's seedTablesFromServer, kept fresh by
-  // POSLayout.tsx's table:status_changed listener) — a table freed on the
-  // Tables screen shows up here with no fetch, not just on the next poll.
-  const tables = useViews((s) => Object.values(s.tables));
+  const tables = useMemo(() => Object.values(tablesMap), [tablesMap]);
 
-  // Shift & Cashier info
+  // Shift & cashier info
   const [activeShift, setActiveShift] = useState<any>(null);
-  const [shiftStatus, setShiftStatus] = useState<string>('LOCAL');
+  const [shiftStatus, setShiftStatus] = useState<'CONFIRMED' | 'LOCAL'>('LOCAL');
   const [shiftElapsed, setShiftElapsed] = useState<string>('0h 0m');
 
-  // Server-side shift totals — instant paint from cache, refreshed in the
-  // background + on payment:confirmed. The authoritative number once sync
-  // catches up (it also folds in refunds / other terminals).
+  // Server-side shift totals — the ceiling once sync catches up (it also
+  // folds in other terminals).
   const { stats, invalidate: invalidateStats } = useShiftStats(
     session?.branchId ?? null,
     activeShift?.shiftId || activeShift?.id || null
   );
 
-  // Local-first "Today's Performance": derived straight from the event store
-  // for this shift's completed orders. Ticks up the instant a payment is
-  // collected on this terminal — before the outbox has shipped it — which is
-  // what "the numbers aren't updating" was really about. The server figure
-  // above is used as a ceiling so another terminal's activity still shows.
+  // Local-first: this shift's completed orders on this terminal. Ticks up the
+  // instant a payment is collected, before the outbox has shipped it.
   const activeShiftId = activeShift?.shiftId || activeShift?.id || null;
-  const localPerf = useViews((s) => {
+  const localPerf = useMemo(() => {
     if (!activeShiftId) return { count: 0, value: 0 };
-    const done = Object.values(s.orders).filter(
-      (o) => o.status === 'COMPLETED' && o.shiftId === activeShiftId,
+    const done = Object.values(ordersMap).filter(
+      (o) => o.status === 'COMPLETED' && resolveShiftId(o.shiftId) === resolveShiftId(activeShiftId),
     );
     const value = done.reduce((sum, o) => sum + Number(o.netAmount ?? o.subtotal ?? 0), 0);
     return { count: done.length, value };
-  });
-  const perf = (() => {
-    const ordersServed = Math.max(localPerf.count, Math.round(stats.ordersServed || 0));
-    const totalValue = Math.max(localPerf.value, Number(stats.totalValue || 0));
-    return {
-      ordersServed,
-      totalValue,
-      averagePerOrder: ordersServed ? totalValue / ordersServed : 0,
-    };
-  })();
+  }, [ordersMap, activeShiftId]);
 
-  // Spec Part 11 — in View Mode (signed in, no shift) order-entry CTAs stop
-  // navigating and explain themselves with an inline "Open a shift" prompt.
+  // Count and value from the SAME side, so the two always describe the same set.
+  const perf = useMemo(() => {
+    const serverServed = Math.round(stats.ordersServed || 0);
+    const serverValue = Number(stats.totalValue || 0);
+    const useServer = serverValue > localPerf.value || serverServed > localPerf.count;
+    return {
+      ordersServed: useServer ? serverServed : localPerf.count,
+      totalValue: useServer ? serverValue : localPerf.value,
+    };
+  }, [stats.ordersServed, stats.totalValue, localPerf.count, localPerf.value]);
+
+  // Spec Part 11 — in View Mode (signed in, no shift) order-entry actions stop
+  // and explain themselves with an "Open a shift" prompt.
   const viewMode = isMounted && isViewMode();
   const guardOrderEntry = (go: () => void) => {
     if (viewMode) {
@@ -125,8 +229,6 @@ export default function HomeDashboard() {
     setIsMounted(true);
     const shift = getPosShift();
     setActiveShift(shift);
-
-    // Compute shift elapsed time
     if (shift?.openedAt) {
       const updateShiftTime = () => {
         const ms = Date.now() - new Date(shift.openedAt).getTime();
@@ -140,487 +242,411 @@ export default function HomeDashboard() {
     }
   }, []);
 
-  // Verify shift with backend (online status check)
+  // Is the shift open on the server too?
   useEffect(() => {
     const s = getPosSession();
     if (!s?.branchId) return;
-
     fetch(`${API_URL}/api/shifts/current?branchId=${s.branchId}`, {
       credentials: 'include',
       headers: { Authorization: `Bearer ${getToken()}` },
     })
       .then((res) => (res.ok ? res.json() : null))
-      .then((data) => {
-        if (data && !data.error && data.status === 'OPEN') {
-          setShiftStatus('CONFIRMED');
-        } else {
-          setShiftStatus('LOCAL');
-        }
-      })
+      .then((data) => setShiftStatus(data && !data.error && data.status === 'OPEN' ? 'CONFIRMED' : 'LOCAL'))
       .catch(() => setShiftStatus('LOCAL'));
   }, []);
 
-  // Configure TopBar for Home
+  // The page is named by the bottom bar's highlighted tab and the title; the
+  // old small-caps "DASHBOARD" line under it added nothing.
+  const firstName = (isMounted ? session?.cashierName : '')?.split(' ')[0] ?? '';
   useTopBar({
     pageTitle: 'Home',
-    breadcrumb: 'Dashboard',
+    breadcrumb: !isMounted ? undefined
+      : activeShift ? `${firstName ? `${firstName} · ` : ''}on shift ${shiftElapsed}`
+      : 'No shift open',
     showBackButton: false,
   });
 
-  // Held orders are local-only drafts (see lib/db.ts's heldOrders table) —
-  // they never become a real ORDER_CREATED event (or a server order at all)
-  // until resumed, so they never appear in useViews.orders. The previous
-  // `activeOrders.filter(o => o.status === 'HELD' || 'PARKED')` check was
-  // always empty for the same reason even before this conversion — neither
-  // status value is ever set on a live order.
-  const heldOrdersCount = useLiveQuery(() => getDB().heldOrders.count(), []) ?? 0;
+  // Held orders are local-only drafts (lib/db.ts heldOrders) until resumed.
+  const heldOrders = useLiveQuery(
+    () => getDB().heldOrders.toArray().then((rows: any[]) => rows.sort((a, b) => String(a.heldAt).localeCompare(String(b.heldAt)))),
+    [],
+  ) ?? [];
 
-  // A payment changes today's revenue/order-count numbers server-side —
-  // force the cached stats to refetch rather than waiting for the next
-  // 60s poll.
+  // A payment changes the server's totals — refetch rather than wait for the poll.
   useEffect(() => {
     if (!posSocket) return;
     posSocket.on('payment:confirmed', invalidateStats);
     return () => { posSocket.off('payment:confirmed', invalidateStats); };
   }, [posSocket, invalidateStats]);
 
-  // The table:status_changed → refresh wiring now lives centrally in
-  // POSLayout.tsx (it refreshes lib/core/views.ts's shared table store,
-  // which this screen and ClientTableMap both read), so no per-screen
-  // listener is needed here anymore.
-
-  // "Needs Attention" — replaces the old Alerts section, which called
-  // GET /api/v1/tenant/alerts (only a GET is registered — the "Clear"
-  // button's DELETE call 404'd) and rendered fields (alert.type/message/
-  // detail/id) that don't exist on that endpoint's actual payload (raw
-  // low-stock rows: itemName/quantity/reorderLevel) — so the section was
-  // permanently empty, and tenant-wide ingredient stock is a manager
-  // concern anyway, not something a cashier acts on mid-service.
-  //
-  // Everything here is derived from data the screen already loads — no
-  // new endpoint — and is directly actionable by whoever's on shift.
-  const isAging = (order: any) => {
-    if (order.status !== 'PENDING' && order.status !== 'IN_KITCHEN') return false;
-    const minutes = (Date.now() - new Date(order.createdAt).getTime()) / 60000;
-    return minutes >= AGING_TICKET_MINUTES;
-  };
-  const agingTickets = useMemo(() => activeOrders.filter(isAging), [activeOrders]);
-  const billRequestedTables = useMemo(
-    () => tables.filter((t: any) => t.status === 'BILL_REQUESTED'),
-    [tables]
+  // ── Needs you ─────────────────────────────────────────────────────────
+  // Only things the person at the till can act on, each with its own button.
+  // Waiting-to-sync is not here: that fixes itself, and the banner under the
+  // top bar says so while there's no connection.
+  const billTables = useMemo(() => tables.filter((t: any) => t.status === 'BILL_REQUESTED'), [tables]);
+  const readyOrders = useMemo(() => activeOrders.filter((o) => o.status === 'READY'), [activeOrders]);
+  const agingOrders = useMemo(
+    () => activeOrders.filter((o) =>
+      (o.status === 'PENDING' || o.status === 'IN_KITCHEN') && minutesSince(o.createdAt) >= AGING_TICKET_MINUTES),
+    [activeOrders],
   );
-  // lib/sync.ts's queueOfflineOrder/queueOfflinePayment/queueItemAdd (and the
-  // offlineOrders/offlinePayments/pendingItemAdds tables they wrote to) are
-  // dead code — nothing has written to those tables since the outbox
-  // (lib/core/outbox.ts) took over. This card used to read only those tables,
-  // so it always reported 0 unsynced and "Retry Now" always "succeeded"
-  // regardless of the real backlog. Poll the actual outbox summary instead —
-  // the same source SyncHealthDot in the top bar already uses, so the two
-  // indicators can't disagree.
-  const [syncSummary, setSyncSummary] = useState<UnsyncedSummary | null>(null);
-  useEffect(() => {
-    let alive = true;
-    const tick = () => getUnsyncedSummary().then((s) => { if (alive) setSyncSummary(s); }).catch(() => {});
-    tick();
-    const h = setInterval(tick, 4000);
-    return () => { alive = false; clearInterval(h); };
-  }, []);
-  const unsyncedCount = syncSummary?.count ?? 0;
-  const stuckCount = (syncSummary?.poisoned ?? 0) + (syncSummary?.abandoned ?? 0);
+  const syncSummary = useSyncSummary();
+  const rejectedCount = (syncSummary?.poisoned ?? 0) + (syncSummary?.abandoned ?? 0);
 
-  const [isRetryingSync, setIsRetryingSync] = useState(false);
-  const retrySync = async () => {
-    setIsRetryingSync(true);
-    kickOutbox('immediate');
-    toast.success('Sync attempted for pending offline data');
-    // Give the drain a moment to actually move something before the summary
-    // re-polls on its own 4s cadence — otherwise the button's own state
-    // clears before there's anything new to see.
-    setTimeout(() => setIsRetryingSync(false), 1000);
+  const checkout = (orderId: string) =>
+    guardOrderEntry(() => router.push(`/pos/order?orderId=${encodeURIComponent(orderId)}&checkout=true`));
+  const serve = async (order: any) => {
+    try {
+      await markServed(order.id);
+      toast.success(`#${order.tokenNumber || order.orderNumber} served`);
+    } catch {
+      toast.error('Could not mark it served. Open the order and try again.');
+    }
   };
 
-  const needsAttentionCount = agingTickets.length + billRequestedTables.length + unsyncedCount;
+  const tasks: ReactNode[] = [];
+  for (const t of billTables as any[]) {
+    const order = t.activeOrderId ? ordersMap[t.activeOrderId] : null;
+    tasks.push(
+      <TaskRow
+        key={`bill-${t.id}`}
+        tone="brand"
+        Icon={Banknote}
+        title={`${t.label} asked for the bill`}
+        detail={order ? <>#{order.tokenNumber || order.orderNumber} · {formatPKR(Math.round(order.netAmount ?? 0))}</> : 'Collect payment at the table'}
+        action={{ label: 'Collect payment', primary: true, onClick: () => (order ? checkout(order.id) : router.push('/pos/tables')) }}
+        onOpen={order ? () => openOrderDetails(order) : undefined}
+      />,
+    );
+  }
+  for (const o of readyOrders as any[]) {
+    const dineIn = !!o.tableLabel;
+    tasks.push(
+      <TaskRow
+        key={`ready-${o.id}`}
+        tone="ok"
+        Icon={BellRing}
+        title={dineIn ? `Food ready for ${o.tableLabel}` : `#${o.tokenNumber || o.orderNumber} is ready`}
+        detail={<><OrderTypeBadge type={o.type} tableLabel={o.tableLabel} size="sm" /> ready {formatAgo(o.readyAt ?? o.updatedAt ?? o.createdAt)}</>}
+        action={dineIn
+          ? { label: 'Served', onClick: () => serve(o) }
+          : { label: 'Collect payment', primary: true, onClick: () => checkout(o.id) }}
+        onOpen={() => openOrderDetails(o)}
+      />,
+    );
+  }
+  for (const o of agingOrders.slice(0, 5) as any[]) {
+    const unsent = o.status === 'PENDING';
+    tasks.push(
+      <TaskRow
+        key={`aging-${o.id}`}
+        tone={minutesSince(o.createdAt) >= 45 ? 'danger' : 'warn'}
+        Icon={Clock}
+        title={`#${o.tokenNumber || o.orderNumber} waiting ${formatElapsed(o.createdAt)}`}
+        detail={<><OrderTypeBadge type={o.type} tableLabel={o.tableLabel} size="sm" /> {unsent ? 'Not sent to the kitchen yet' : 'Check with the kitchen'}</>}
+        action={{ label: 'Open', onClick: () => openOrderDetails(o) }}
+      />,
+    );
+  }
+  if (rejectedCount > 0) {
+    tasks.push(
+      <TaskRow
+        key="rejected"
+        tone="danger"
+        Icon={AlertCircle}
+        title={`${rejectedCount} change${rejectedCount === 1 ? '' : 's'} need a manager`}
+        detail="The server did not accept them. Nothing is lost."
+        action={{ label: 'Review', onClick: () => router.push('/pos/settings?section=sync') }}
+      />,
+    );
+  }
+  const taskCount = billTables.length + readyOrders.length + agingOrders.length + (rejectedCount > 0 ? 1 : 0);
+
+  const pendingOpen = isMounted && activeShift && isShiftPendingOpen(activeShift.shiftId);
+  const shiftPill = !activeShift ? null
+    : pendingOpen ? { label: 'Opened offline', tone: 'bg-sunken text-ink-2', dot: 'bg-ink-4' }
+    : shiftStatus === 'CONFIRMED' ? { label: 'Open', tone: 'bg-ok/10 text-ok', dot: 'bg-ok' }
+    : null;
 
   return (
-    <div className="flex flex-col h-[calc(100vh-72px-64px)] w-full bg-[#F8FAFC] overflow-hidden">
-      {/* Search Header Strip */}
-      <div className="bg-white border-b border-[#E2E8F0] px-8 py-4 shrink-0 shadow-xs flex items-center justify-between">
-        <div className="relative w-96">
-          <span className="material-symbols-outlined absolute left-3.5 top-1/2 -translate-y-1/2 text-[#64748B] text-xl">
-            search
-          </span>
-          <input
-            type="text"
-            placeholder="Search orders, tables, or tickets..."
-            value={homeSearch}
-            onChange={(e) => setHomeSearch(e.target.value)}
-            className="w-full pl-11 pr-4 py-2.5 rounded-xl bg-[#F1F5F9] border border-[#CBD5E1] text-[#0F172A] placeholder-[#94A3B8] text-sm font-medium focus:outline-none focus:ring-2 focus:ring-[#D97706] focus:bg-white transition-all"
-          />
-          {homeSearch && (
-            <button
-              onClick={() => setHomeSearch('')}
-              className="absolute right-3 top-1/2 -translate-y-1/2 text-[#64748B] hover:text-[#0F172A]"
-            >
-              <span className="material-symbols-outlined text-sm">close</span>
-            </button>
-          )}
-        </div>
-      </div>
-
-      {/* Main Grid Content Area */}
-      <main className="flex-1 grid grid-cols-12 overflow-hidden">
-        {/* Left Column (60%) */}
-        <div className="col-span-7 p-8 overflow-y-auto no-scrollbar flex flex-col gap-8">
-          {/* Hero Actions Grid (4 Cards 2x2 Layout) */}
-          <section>
-            <div className="grid grid-cols-2 gap-5">
-              {[
-                {
-                  label: 'New Order',
-                  sublabel: 'Table service & floor plan',
-                  icon: 'restaurant',
-                  usePrimary: true,
-                  onClick: () => guardOrderEntry(() => router.push('/pos/tables')),
-                },
-                {
-                  label: 'Takeaway Order',
-                  sublabel: 'Quick pick-up & counter order',
-                  icon: 'shopping_bag',
-                  usePrimary: false,
-                  onClick: () => guardOrderEntry(() => router.push('/pos/order?type=takeaway')),
-                },
-                {
-                  label: 'Active Orders',
-                  sublabel: 'View kitchen & live orders',
-                  icon: 'receipt_long',
-                  usePrimary: false,
-                  onClick: () => router.push('/pos/tickets'),
-                },
-                {
-                  label: 'Held Orders',
-                  sublabel: heldOrdersCount > 0 ? `${heldOrdersCount} held order${heldOrdersCount > 1 ? 's' : ''}` : 'No held orders',
-                  icon: 'pause',
-                  usePrimary: false,
-                  onClick: () => router.push('/pos/tickets?filter=held'),
-                },
-              ].map((action, idx) => (
-                <div
-                  key={idx}
-                  onClick={action.onClick}
-                  className={`hero-card h-[180px] rounded-2xl flex flex-col justify-between p-6 cursor-pointer transition-all hover:scale-[1.01] active:scale-[0.98] ${
-                    action.usePrimary
-                      ? 'bg-[#EA580C] text-white shadow-xl shadow-orange-500/30 border-none'
-                      : 'bg-white border border-[#E2E8F0] hover:border-[#CBD5E1] shadow-sm text-[#0F172A]'
-                  }`}
-                >
-                  <div
-                    className={`w-12 h-12 rounded-full flex items-center justify-center ${
-                      action.usePrimary
-                        ? 'bg-white/20 border border-white/30 text-white'
-                        : 'bg-amber-50 border border-amber-200 text-[#D97706]'
-                    }`}
-                  >
-                    <span className="material-symbols-outlined text-3xl">{action.icon}</span>
-                  </div>
-                  <div>
-                    <div className={`clash-display text-2xl font-bold ${action.usePrimary ? 'text-white' : 'text-[#0F172A]'}`}>
-                      {action.label}
-                    </div>
-                    <div className={`text-sm font-semibold ${action.usePrimary ? 'text-white/95' : 'text-[#64748B]'}`}>
-                      {action.sublabel}
-                    </div>
-                  </div>
-                </div>
-              ))}
-            </div>
-          </section>
-
-          {/* Active Orders Strip */}
-          <section>
-            <div className="flex justify-between items-center mb-4">
-              <h3 className="clash-display text-2xl text-[#0F172A]">Active Orders</h3>
+    <div className="h-full w-full bg-canvas overflow-y-auto lg:overflow-hidden no-scrollbar">
+      <main className="min-h-full lg:h-full grid grid-cols-1 lg:grid-cols-12">
+        {/* ── Left: start, needs you, in progress, on hold ─────────────── */}
+        <div className="lg:col-span-7 p-4 sm:p-6 lg:overflow-y-auto no-scrollbar flex flex-col gap-6">
+          {/* Four starting points, each drawn as what it is: a laid table, a
+              takeaway bag (Codex's scenes), a ticket, a slip waiting on the
+              kitchen rail. Recognisable before anyone reads a word. */}
+          <section className="grid grid-cols-2 gap-3">
+            {([
+              { label: 'Dine-in', sub: 'Choose a table', kind: 'dine-in', primary: true, guard: true, go: () => router.push('/pos/tables') },
+              { label: 'Takeaway', sub: 'At the counter', kind: 'takeaway', primary: false, guard: true, go: () => router.push('/pos/order?type=takeaway') },
+              {
+                label: 'Tickets',
+                sub: activeOrders.length > 0 ? `${activeOrders.length} in progress` : 'Nothing in progress',
+                kind: 'tickets', primary: false, guard: false, go: () => router.push('/pos/tickets'),
+              },
+              {
+                label: 'On hold',
+                sub: heldOrders.length > 0 ? `${heldOrders.length} waiting` : 'None waiting',
+                kind: 'on-hold', primary: false, guard: false, go: () => router.push('/pos/tickets?filter=held'),
+              },
+            ] as const).map((a) => (
               <button
-                onClick={() => router.push('/pos/tickets')}
-                className="text-[#D97706] font-bold text-sm flex items-center gap-1 hover:underline"
+                key={a.label}
+                type="button"
+                onClick={() => (a.guard ? guardOrderEntry(a.go) : a.go())}
+                className={`relative overflow-hidden min-h-[120px] sm:min-h-[128px] rounded-xl p-4 flex flex-col justify-end text-left transition-colors active:scale-[0.99] ${
+                  a.primary
+                    ? 'bg-brand-soft border border-brand/25 hover:border-brand/50'
+                    : 'bg-surface border border-line hover:border-line-strong'
+                }`}
               >
-                View All <span className="material-symbols-outlined text-sm">arrow_forward</span>
+                <ServiceIllustration
+                  kind={a.kind}
+                  className="absolute w-[88px] h-[70px] sm:w-[112px] sm:h-[90px] -right-1 -top-1 sm:top-0 opacity-90 pointer-events-none"
+                />
+                <span className="relative z-10 min-w-0">
+                  <span className="block text-[16px] font-semibold leading-tight text-ink">{a.label}</span>
+                  <span className="block text-[12px] mt-0.5 truncate text-ink-3">{a.sub}</span>
+                </span>
               </button>
-            </div>
-            <div className="flex gap-4 overflow-x-auto pb-4 no-scrollbar">
-              {activeOrders.length === 0 && homeSearch === '' ? (
-                <div className="text-[#64748B] italic p-4">No active orders</div>
-              ) : (
-                (() => {
-                  const filtered = homeSearch
-                    ? activeOrders.filter(
-                        (o) =>
-                          (o.orderNumber || '').toLowerCase().includes(homeSearch.toLowerCase()) ||
-                          (o.tableLabel || '').toLowerCase().includes(homeSearch.toLowerCase()) ||
-                          (o.type || '').toLowerCase().includes(homeSearch.toLowerCase())
-                      )
-                    : activeOrders;
-
-                  if (filtered.length === 0 && homeSearch !== '') {
-                    return <div className="text-[#64748B] italic p-4">No orders match your search</div>;
-                  }
-
-                  return filtered.map((order: any) => {
-                    const itemCount = Array.isArray(order.items)
-                      ? order.items.reduce((acc: number, i: any) => acc + (i.qty ?? i.quantity ?? 1), 0)
-                      : (order.itemCount || order.itemsCount || 1);
-                    const amount = order.netAmount ?? order.totalAmount ?? order.total ?? order.subtotal ?? 0;
-                    const typeLabel = order.type === 'DINE_IN' ? 'DINE-IN' : order.type === 'TAKEAWAY' ? 'TAKEAWAY' : 'DELIVERY';
-                    // Same left-accent language Tickets already uses for
-                    // service type (see TicketsDashboard's "Dine-In" /
-                    // "Takeaway & Delivery" section dots) rather than
-                    // inventing a new colour scheme just for this card.
-                    const accentColor = order.type === 'DINE_IN' ? '#2A5DB0' : 'var(--pos-primary,#F59E0B)';
-
-                    return (
-                      <div
-                        key={order.id}
-                        onClick={() => openOrderDetails(order)}
-                        style={{ borderLeftColor: accentColor, borderLeftWidth: '3px' }}
-                        className="active-order-chip shrink-0 w-[210px] p-4 bg-white rounded-2xl cursor-pointer shadow-sm hover:shadow-md hover:border-[#CBD5E1] transition-all border border-[#E2E8F0] flex flex-col gap-2.5"
-                      >
-                        <div className="flex justify-between items-start gap-2">
-                          <span className="text-[#0F172A] font-bold clash-display text-lg leading-none">#{order.tokenNumber || order.orderNumber}</span>
-                          <StatusBadge status={order.status} />
-                        </div>
-                        <div className="flex items-center gap-1.5 flex-wrap">
-                          <span className="text-[10px] font-bold text-[#64748B] bg-[#F1F5F9] px-1.5 py-0.5 rounded uppercase tracking-wider">{typeLabel}</span>
-                          {order.tableLabel && (
-                            <span className="text-[10px] font-bold text-[#475569] bg-[#F8FAFC] border border-[#E2E8F0] px-1.5 py-0.5 rounded">T-{order.tableLabel}</span>
-                          )}
-                        </div>
-                        <div className="text-xs text-[#64748B] font-medium truncate">{itemCount} item{itemCount === 1 ? '' : 's'}</div>
-                        <div className="flex justify-between items-end pt-1 mt-auto border-t border-[#F1F5F9]">
-                          <span className="text-[#0F172A] font-bold clash-display">{formatPKR(Math.round(amount))}</span>
-                          {order.createdAt && <TicketTimer createdAt={order.createdAt} />}
-                        </div>
-                      </div>
-                    );
-                  });
-                })()
-              )}
-            </div>
+            ))}
           </section>
 
-          {/* Needs Attention — real, actionable signal derived from data this
-              screen already loads, in place of the old "Alerts" section
-              (which called a GET-only endpoint's DELETE, rendered fields
-              that endpoint never returned, and showed manager-facing
-              ingredient stock to a cashier — see HomeDashboard notes above). */}
-          <section className="flex flex-col gap-2" id="needs-attention-section">
-            <h3 className="clash-display text-2xl mb-1 text-[#0F172A]">Needs Attention</h3>
-            {needsAttentionCount === 0 ? (
-              <div className="p-4 bg-emerald-50 border border-emerald-200 rounded-xl flex items-center gap-3 text-emerald-700">
-                <span className="material-symbols-outlined">check_circle</span>
-                <p className="font-bold">All clear — nothing waiting on you.</p>
+          {/* Phone only: everything below splits by tab so a long "in
+              progress" list can never bury the shift card and tables a
+              screen-height down. Desktop keeps both columns side by side and
+              never looks at this state. */}
+          <div className="lg:hidden grid grid-cols-2 gap-0.5 p-1 rounded-xl bg-sunken border border-line">
+            <button
+              type="button"
+              onClick={() => setMobileTab('orders')}
+              className={`h-11 rounded-lg text-[14px] font-semibold transition-colors ${
+                mobileTab === 'orders' ? 'bg-surface text-ink shadow-[0_1px_2px_rgba(15,23,42,0.08)]' : 'text-ink-3'
+              }`}
+            >
+              Orders{taskCount > 0 ? ` · ${taskCount}` : ''}
+            </button>
+            <button
+              type="button"
+              onClick={() => setMobileTab('shift')}
+              className={`h-11 rounded-lg text-[14px] font-semibold transition-colors ${
+                mobileTab === 'shift' ? 'bg-surface text-ink shadow-[0_1px_2px_rgba(15,23,42,0.08)]' : 'text-ink-3'
+              }`}
+            >
+              Shift &amp; tables
+            </button>
+          </div>
+
+          {taskCount > 0 && (
+            <section className={mobileTab === 'orders' ? '' : 'hidden lg:block'}>
+              <SectionTitle count={taskCount}>Needs you</SectionTitle>
+              <div className="bg-surface border border-line rounded-xl divide-y divide-line overflow-hidden">
+                {tasks}
+                {agingOrders.length > 5 && (
+                  <button
+                    type="button"
+                    onClick={() => router.push('/pos/tickets')}
+                    className="w-full h-11 px-4 text-left text-[14px] font-semibold text-brand hover:bg-sunken"
+                  >
+                    {agingOrders.length - 5} more waiting orders
+                  </button>
+                )}
+              </div>
+            </section>
+          )}
+
+          <section className={mobileTab === 'orders' ? '' : 'hidden lg:block'}>
+            <SectionTitle
+              count={activeOrders.length}
+              action={activeOrders.length > 0 ? <LinkButton onClick={() => router.push('/pos/tickets')}>All tickets</LinkButton> : undefined}
+            >
+              Orders in progress
+            </SectionTitle>
+            {activeOrders.length === 0 ? (
+              <div className="px-4 py-5 rounded-xl bg-surface border border-line flex items-center gap-4">
+                <ServiceIllustration kind="tickets" className="w-[72px] h-[58px] shrink-0" />
+                <p className="text-[14px] text-ink-3">No orders in progress. Start one with Dine-in or Takeaway above.</p>
               </div>
             ) : (
-              <div className="flex flex-col gap-2">
-                {agingTickets.map((order: any) => {
-                  const minutes = Math.floor((Date.now() - new Date(order.createdAt).getTime()) / 60000);
-                  return (
-                    <div
-                      key={`aging-${order.id}`}
-                      onClick={() => openOrderDetails(order)}
-                      className="p-4 bg-amber-50 border border-amber-200 rounded-xl flex items-center justify-between shadow-sm cursor-pointer hover:border-amber-300 transition-colors"
-                    >
-                      <div className="flex items-center gap-4">
-                        <span className="material-symbols-outlined text-amber-600">schedule</span>
-                        <div>
-                          <p className="font-bold text-[#0F172A]">Order #{order.tokenNumber || order.orderNumber} has been waiting {minutes}m</p>
-                          <p className="text-xs text-[#64748B]">{order.tableLabel ? `Table ${order.tableLabel}` : order.type} · still {order.status === 'PENDING' ? 'not sent to kitchen' : 'in the kitchen'}</p>
-                        </div>
-                      </div>
-                      <span className="text-amber-700 font-bold text-xs uppercase tracking-widest px-2">View</span>
-                    </div>
-                  );
-                })}
-
-                {billRequestedTables.map((t: any) => (
-                  <div
-                    key={`bill-${t.id}`}
-                    onClick={() => router.push('/pos/tables')}
-                    className="p-4 bg-rose-50 border border-rose-200 rounded-xl flex items-center justify-between shadow-sm cursor-pointer hover:border-rose-300 transition-colors"
-                  >
-                    <div className="flex items-center gap-4">
-                      <span className="material-symbols-outlined text-rose-600">payments</span>
-                      <div>
-                        <p className="font-bold text-[#0F172A]">Table {t.label} is waiting for the bill</p>
-                        <p className="text-xs text-[#64748B]">Customer requested payment</p>
-                      </div>
-                    </div>
-                    <span className="text-rose-700 font-bold text-xs uppercase tracking-widest px-2">Go to Table</span>
-                  </div>
+              <div className="grid grid-cols-[repeat(auto-fill,minmax(232px,1fr))] gap-3">
+                {activeOrders.map((order: any) => (
+                  <TicketCard
+                    key={order.id}
+                    compact
+                    orderNumber={String(order.tokenNumber || order.orderNumber)}
+                    type={order.type}
+                    tableLabel={order.tableLabel}
+                    status={order.status}
+                    createdAt={order.createdAt}
+                    lines={viewLines(order)}
+                    total={Math.round(order.netAmount ?? order.totalAmount ?? 0)}
+                    onOpen={() => openOrderDetails(order)}
+                  />
                 ))}
-
-                {unsyncedCount > 0 && (
-                  <div className={`p-4 rounded-xl flex items-center justify-between shadow-sm border ${
-                    stuckCount > 0 ? 'bg-rose-50 border-rose-200' : 'bg-sky-50 border-sky-200'
-                  }`}>
-                    <div className="flex items-center gap-4">
-                      <span className={`material-symbols-outlined ${stuckCount > 0 ? 'text-rose-600' : 'text-sky-600'}`}>
-                        {stuckCount > 0 ? 'error' : 'cloud_off'}
-                      </span>
-                      <div>
-                        <p className="font-bold text-[#0F172A]">
-                          {stuckCount > 0
-                            ? `${stuckCount} change${stuckCount > 1 ? 's' : ''} the server rejected — needs a manager`
-                            : `${unsyncedCount} change${unsyncedCount > 1 ? 's' : ''} not yet synced`}
-                        </p>
-                        <p className="text-xs text-[#64748B]">
-                          {stuckCount > 0 ? 'Review in Settings → Sync & Data' : 'Will sync automatically in the background'}
-                        </p>
-                      </div>
-                    </div>
-                    <button
-                      onClick={retrySync}
-                      disabled={isRetryingSync}
-                      className="bg-sky-600 text-white px-4 py-1.5 rounded-lg font-bold text-sm shadow-sm disabled:opacity-50"
-                    >
-                      {isRetryingSync ? 'Syncing…' : 'Retry Now'}
-                    </button>
-                  </div>
-                )}
               </div>
             )}
           </section>
+
+          {heldOrders.length > 0 && (
+            <section className={mobileTab === 'orders' ? '' : 'hidden lg:block'}>
+              <SectionTitle count={heldOrders.length}>On hold</SectionTitle>
+              <div className="bg-surface border border-line rounded-xl divide-y divide-line overflow-hidden">
+                {heldOrders.map((h: any) => {
+                  const items = (h.cart ?? []).reduce((n: number, c: any) => n + (Number(c.quantity) || 0), 0);
+                  const total = (h.cart ?? []).reduce((n: number, c: any) => n + (Number(c.subtotal) || 0), 0);
+                  return (
+                    <TaskRow
+                      key={h.id}
+                      tone="warn"
+                      Icon={Pause}
+                      title={h.tableLabel ? `${h.tableLabel}` : h.orderType === 'TAKEAWAY' ? 'Takeaway' : 'Order'}
+                      detail={<>{items} item{items === 1 ? '' : 's'} · {formatPKR(Math.round(total))}{h.heldAt ? ` · held ${formatAgo(h.heldAt)}` : ''}</>}
+                      action={{ label: 'Resume', onClick: () => guardOrderEntry(() => router.push(`/pos/order?heldOrderId=${encodeURIComponent(h.id)}`)) }}
+                    />
+                  );
+                })}
+              </div>
+            </section>
+          )}
         </div>
 
-        {/* Right Column (40%) */}
-        <div className="col-span-5 bg-[#F8FAFC] border-l border-[#E2E8F0] p-6 overflow-y-auto no-scrollbar flex flex-col gap-8">
-          {/* Shift Info Card */}
-          <section className="bg-white border border-[#E2E8F0] rounded-2xl p-6 shadow-sm">
-            <div className="flex justify-between items-start mb-6">
-              <div>
-                <h4 className="text-[#64748B] text-xs font-bold uppercase tracking-wider mb-1">Your Shift</h4>
-                <div className="flex items-center gap-2">
-                  <span className="clash-display text-2xl font-bold text-[#0F172A]">
+        {/* ── Right: my shift, then the floor ─────────────────────────── */}
+        <div
+          className={`lg:col-span-5 border-t lg:border-t-0 lg:border-l border-line p-4 sm:p-6 lg:overflow-y-auto no-scrollbar flex-col gap-6 ${
+            mobileTab === 'shift' ? 'flex' : 'hidden lg:flex'
+          }`}
+        >
+          <section className="bg-surface border border-line rounded-xl">
+            <div className="p-4 flex items-start justify-between gap-4">
+              <div className="min-w-0">
+                <p className="text-[12px] text-ink-3">Your shift</p>
+                <div className="mt-1 flex items-center gap-2 min-w-0">
+                  <h3 className="text-[16px] font-semibold text-ink truncate">
                     {isMounted ? session?.cashierName || 'Operator' : 'Operator'}
-                  </span>
-                  {activeShift && (
-                    <span
-                      className={`px-2 py-0.5 text-[10px] font-black uppercase rounded-full flex items-center gap-1.5 ${
-                        shiftStatus === 'CONFIRMED'
-                          ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
-                          : 'bg-slate-100 text-slate-700 border border-slate-200'
-                      }`}
-                    >
-                      <span
-                        className={`w-1.5 h-1.5 rounded-full ${
-                          shiftStatus === 'CONFIRMED' ? 'bg-emerald-500' : 'bg-slate-400'
-                        }`}
-                      />
-                      {shiftStatus === 'CONFIRMED' ? 'Active' : 'Local'}
+                  </h3>
+                  {shiftPill && (
+                    // Plain dot and words, the same as the sign-in screen's
+                    // status: no pill.
+                    <span className="inline-flex items-center gap-1.5 text-[12px] text-ink-3 shrink-0">
+                      <span className={`w-2 h-2 rounded-full ${shiftPill.dot}`} />
+                      {shiftPill.label}
                     </span>
                   )}
                 </div>
               </div>
-            </div>
-            <div className="flex items-center gap-2 text-[#D97706]">
-              <span className="material-symbols-outlined">schedule</span>
-              <span className="clash-display text-xl font-bold tracking-wide">Elapsed: {shiftElapsed}</span>
-            </div>
-          </section>
-
-          {/* Today at a Glance */}
-          <section>
-            <h4 className="clash-display text-2xl mb-4 text-[#0F172A]">Today's Performance</h4>
-            <div className="flex flex-col gap-3">
-              <div className="bg-white border border-[#E2E8F0] p-4 flex justify-between items-center rounded-xl shadow-sm">
-                <span className="text-[#64748B] font-semibold">Orders served</span>
-                <div className="flex flex-col items-end">
-                  <span className="clash-display text-[36px] font-bold text-[#0F172A] leading-none">{perf.ordersServed}</span>
-                  <span className="text-xs text-[#94A3B8] font-medium mt-1">{activeShift ? 'This shift' : 'No shift open'}</span>
-                </div>
-              </div>
-              <div className="bg-white border border-[#E2E8F0] p-4 flex justify-between items-center rounded-xl shadow-sm">
-                <span className="text-[#64748B] font-semibold">Total value</span>
-                <div className="flex flex-col items-end">
-                  <span className="clash-display text-2xl font-bold text-[#0F172A]">{formatPKR(Math.round(perf.totalValue))}</span>
-                  <span className="text-xs text-[#94A3B8] font-medium mt-1">{activeShift ? 'This shift' : 'No shift open'}</span>
-                </div>
-              </div>
-              <div className="bg-white border border-[#E2E8F0] p-4 flex justify-between items-center rounded-xl shadow-sm">
-                <span className="text-[#64748B] font-semibold">Average per order</span>
-                <div className="flex flex-col items-end">
-                  <span className="clash-display text-2xl font-bold text-[#0F172A]">{formatPKR(Math.round(perf.averagePerOrder))}</span>
-                  <span className="text-xs text-[#94A3B8] font-medium mt-1">{activeShift ? 'Per order this shift' : 'No shift open'}</span>
-                </div>
+              <div className="text-right shrink-0">
+                <p className="text-[12px] text-ink-3">On shift</p>
+                <p className="mt-1 text-[16px] font-semibold text-ink tabular-nums">{activeShift ? shiftElapsed : '—'}</p>
               </div>
             </div>
-          </section>
-
-          {/* Table Status Mini Map (Original UI) */}
-          <section className="flex-1 flex flex-col">
-            <div className="flex justify-between items-center mb-4">
-              <h4 className="clash-display text-2xl text-[#0F172A]">Table Overview</h4>
-              <button onClick={() => router.push('/pos/tables')} className="text-[#D97706] text-sm font-bold border-b border-[#D97706] hover:text-[#B45309]">
-                View Full Floor
-              </button>
-            </div>
-            <div className="flex-1 bg-white border border-[#E2E8F0] rounded-2xl p-4 flex flex-col relative overflow-hidden shadow-sm">
-              {(() => {
-                const tablesByFloor = tables.reduce((acc, t) => {
-                  const f = t.floorNumber || 1;
-                  if (!acc[f]) acc[f] = [];
-                  acc[f].push(t);
-                  return acc;
-                }, {} as Record<number, any[]>);
-
-                const floorNumbers = Object.keys(tablesByFloor)
-                  .map(Number)
-                  .sort((a, b) => a - b);
-
-                return (
-                  <div
-                    id="home-table-carousel"
-                    className="flex-1 overflow-x-auto overflow-y-hidden no-scrollbar w-full flex snap-x snap-mandatory"
-                    style={{ scrollBehavior: 'smooth', msOverflowStyle: 'none', scrollbarWidth: 'none' }}
+            <dl className="grid grid-cols-2 border-t border-line divide-x divide-line">
+              {[
+                ['Orders paid', String(perf.ordersServed)],
+                ['Sales', formatPKR(Math.round(perf.totalValue))],
+              ].map(([label, value]) => (
+                <div key={label} className="px-4 py-3 min-w-0">
+                  <dt className="text-[12px] text-ink-3">{label}</dt>
+                  <dd className="mt-0.5 text-[20px] font-semibold text-ink tabular-nums truncate">{value}</dd>
+                </div>
+              ))}
+            </dl>
+            {activeShift && (
+              // Close shift gets its own full-width row: it is the one that
+              // ends the day, and three across didn't fit their labels at
+              // tablet width ("Close s…").
+              <div className="p-3 border-t border-line grid grid-cols-2 gap-2">
+                {([
+                  { label: 'Cash in / out', Icon: Wallet, act: 'cash', wide: false },
+                  { label: 'Take a break', Icon: Coffee, act: 'break', wide: false },
+                  { label: 'Close shift', Icon: LogOut, act: 'close', wide: true },
+                ] as const).map((b) => (
+                  <button
+                    key={b.act}
+                    type="button"
+                    onClick={() => askShift(b.act)}
+                    className={`h-11 px-3 rounded-lg border border-line-strong bg-surface text-[14px] font-semibold text-ink hover:bg-sunken inline-flex items-center justify-center gap-2 min-w-0 ${b.wide ? 'col-span-2' : ''}`}
                   >
-                    {floorNumbers.length === 0 ? (
-                      <div className="w-full flex flex-col items-center justify-center text-[#64748B] gap-2 my-auto">
-                        <span className="material-symbols-outlined text-3xl">table_restaurant</span>
-                        <span className="text-sm font-medium">No floor plan data loaded</span>
-                      </div>
-                    ) : (
-                      floorNumbers.map((fNum) => (
-                        <div key={fNum} className="min-w-full flex-shrink-0 snap-center flex flex-col items-center justify-start w-full pt-1">
-                          {floorNumbers.length > 1 && (
-                            <h5 className="text-[#64748B] text-xs font-bold uppercase tracking-wider mb-2 text-center w-full shrink-0">
-                              Floor {fNum}
-                            </h5>
-                          )}
-                          <div className="grid grid-cols-7 gap-x-2 gap-y-4 justify-items-center w-full px-2 pt-1 pb-6">
-                            {tablesByFloor[fNum].map((t: any) => (
-                              <div
-                                key={t.id}
-                                onClick={() =>
-                                  guardOrderEntry(() =>
-                                    router.push(`/pos/order?type=dine-in&tableId=${t.id}&tableLabel=${encodeURIComponent(t.label)}`)
-                                  )
-                                }
-                                className="flex flex-col items-center gap-1.5 cursor-pointer transition-transform hover:scale-110"
-                              >
-                                <div
-                                  className={`size-8 rounded-full ${
-                                    t.status !== 'FREE' ? 'bg-amber-500 ring-amber-200' : 'bg-emerald-500 ring-emerald-200'
-                                  } ring-4 shadow-sm`}
-                                />
-                                <span className="text-xs text-[#0F172A] font-bold text-center">{t.label}</span>
-                              </div>
-                            ))}
-                          </div>
-                        </div>
-                      ))
-                    )}
-                  </div>
-                );
-              })()}
+                    <b.Icon className="w-4 h-4 text-ink-3 shrink-0" />
+                    <span className="truncate">{b.label}</span>
+                  </button>
+                ))}
+              </div>
+            )}
+          </section>
+
+          <section className="bg-surface border border-line rounded-xl">
+            <div className="px-4 pt-2 flex items-center justify-between min-h-11">
+              <h3 className="text-[16px] font-semibold text-ink">Tables</h3>
+              <LinkButton onClick={() => router.push('/pos/tables')}>Floor plan</LinkButton>
             </div>
+            {tables.length === 0 ? (
+              <div className="px-4 pb-6 pt-2 flex flex-col items-center text-center">
+                <ServiceIllustration kind="floor" className="w-32 h-[102px] mb-2" />
+                <span className="text-[14px] text-ink-3">No floor plan loaded</span>
+              </div>
+            ) : (
+              <>
+                <div className="px-4 pb-3 flex flex-wrap gap-x-4 gap-y-1">
+                  {(['FREE', 'OCCUPIED', 'BILL_REQUESTED', 'RESERVED', 'DIRTY'] as const).map((st) => {
+                    const n = tables.filter((t: any) => t.status === st).length;
+                    if (!n) return null;
+                    return (
+                      <span key={st} className="inline-flex items-center gap-1.5 text-[12px] text-ink-3">
+                        <span className={`w-2 h-2 rounded-full ${TABLE_TONE[st].dot}`} />
+                        <span className="tabular-nums font-semibold text-ink-2">{n}</span> {TABLE_TONE[st].label}
+                      </span>
+                    );
+                  })}
+                </div>
+                <div className="px-4 pb-4 flex flex-col gap-4">
+                  {Object.entries(
+                    tables.reduce((acc: Record<number, any[]>, t: any) => {
+                      const f = t.floorNumber || 1;
+                      (acc[f] ||= []).push(t);
+                      return acc;
+                    }, {}),
+                  )
+                    .sort(([a], [b]) => Number(a) - Number(b))
+                    .map(([floor, list], _i, all) => (
+                      <div key={floor}>
+                        {all.length > 1 && <p className="text-[12px] text-ink-3 mb-2">Floor {floor}</p>}
+                        <div className="grid grid-cols-[repeat(auto-fill,minmax(64px,1fr))] gap-2">
+                          {/* Number order (T-1, T-2 … T-11): the store's order is
+                              arbitrary, and staff find a table by its number. */}
+                          {(list as any[]).slice().sort((x, y) => String(x.label).localeCompare(String(y.label), undefined, { numeric: true })).map((t) => {
+                            const tone = TABLE_TONE[t.status as keyof typeof TABLE_TONE] ?? TABLE_TONE.FREE;
+                            const order = t.activeOrderId ? ordersMap[t.activeOrderId] : null;
+                            return (
+                              <button
+                                key={t.id}
+                                type="button"
+                                // A busy table opens what's on it; only a free
+                                // one starts a new order (Codex's rule: it
+                                // used to start a second order on a busy table).
+                                onClick={() =>
+                                  guardOrderEntry(() => {
+                                    if (order) openOrderDetails(order);
+                                    else if (t.status !== 'FREE') router.push('/pos/tables');
+                                    else router.push(`/pos/order?type=dine-in&tableId=${t.id}&tableLabel=${encodeURIComponent(t.label)}`);
+                                  })
+                                }
+                                className={`h-14 rounded-lg border px-1.5 flex flex-col items-center justify-center transition-colors ${tone.tile}`}
+                                title={`${t.label} · ${tone.label}`}
+                              >
+                                <span className="text-[14px] font-semibold leading-none">{t.label}</span>
+                                {order?.createdAt && (
+                                  <span className="mt-1 text-[12px] leading-none opacity-80 tabular-nums">{formatElapsed(order.createdAt)}</span>
+                                )}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    ))}
+                </div>
+              </>
+            )}
           </section>
         </div>
       </main>

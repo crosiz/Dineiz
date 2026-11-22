@@ -2,12 +2,14 @@
 
 import { useState, useEffect, useMemo } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
-import { useCartStore } from '@/lib/store';
+import { cartItemKey, useCartStore } from '@/lib/store';
 import { useMenu, groupByCategory } from '@/hooks/useMenu';
 import { useRouter, useSearchParams } from 'next/navigation';
 import { VariationPicker, DiscountModal } from './components';
 import type { CachedMenuItem } from '@/lib/db';
-import { MenuItemCard, type ViewMode } from '@/components/MenuItemCard';
+import type { ViewMode } from '@/components/MenuItemCard';
+import { OrderPanel } from '@/components/OrderPanel';
+import { MenuBrowser } from '@/components/MenuBrowser';
 import { toast } from 'sonner';
 import { getDB } from '@/lib/db';
 import { v4 as uuid } from 'uuid';
@@ -17,93 +19,51 @@ import { ConfirmModal } from '@/components/ui/ConfirmModal';
 import { getToken } from '@/lib/pos-session';
 import { VoidItemBottomSheet } from './VoidItemBottomSheet';
 import * as commands from '@/lib/core/commands';
-import { useViews, seedServerOrder } from '@/lib/core/views';
+import { useViews, seedServerOrder, resolveLocalOrderId } from '@/lib/core/views';
 import { useBrandingStore } from '@/lib/branding-store';
 import { formatPKR } from '@/lib/utils';
 import { saveCartDraft, loadCartDraft, clearCartDraft } from '@/lib/core/drafts';
 import { CustomerPickerSheet, type PickedCustomer } from '@/components/CustomerPickerSheet';
+import { AssignWaiterSheet } from '@/app/pos/tables/AssignWaiterSheet';
+import { ServiceIllustration } from '@/components/ServiceIllustration';
 
-function SwipeableCartItem({ cartItem, incrementItem, decrementItem, removeItem }: any) {
-  const [touchStart, setTouchStart] = useState<number | null>(null);
-  const [touchEnd, setTouchEnd] = useState<number | null>(null);
-  const [swiped, setSwiped] = useState(false);
-
-  const minSwipeDistance = 50;
-
-  const onTouchStart = (e: React.TouchEvent) => {
-    setTouchEnd(null);
-    setTouchStart(e.targetTouches[0].clientX);
-  };
-
-  const onTouchMove = (e: React.TouchEvent) => setTouchEnd(e.targetTouches[0].clientX);
-
-  const onTouchEnd = () => {
-    if (!touchStart || !touchEnd) return;
-    const distance = touchStart - touchEnd;
-    const isLeftSwipe = distance > minSwipeDistance;
-    const isRightSwipe = distance < -minSwipeDistance;
-
-    if (isLeftSwipe) setSwiped(true);
-    if (isRightSwipe) setSwiped(false);
-  };
+// Give the name its own row so long dishes remain readable in a narrow
+// order panel. Quantity and price share the second row; at one portion the
+// minus becomes remove. The configuration key targets only this exact set
+// of extras, not every portion of the same dish.
+function SwipeableCartItem({ cartItem, incrementItem, decrementItem }: any) {
+  const addOns: string[] = (cartItem.selectedAddOns ?? []).map((a: any) => a.name);
+  const detail = [cartItem.selectedVariation?.name, ...addOns.map((n) => `+ ${n}`)].filter(Boolean).join(' · ');
+  const lastOne = cartItem.quantity <= 1;
+  const accessibleName = [cartItem.name, detail].filter(Boolean).join(', ');
+  const stepBtn = 'w-11 h-11 grid place-items-center text-ink-2 hover:bg-sunken hover:text-ink transition-colors';
 
   return (
-    <div className="relative overflow-hidden border-b border-[#E2E8F0] group bg-white">
-      {/* Delete Background */}
-      <div className="absolute inset-y-0 right-0 w-24 bg-rose-600 flex items-center justify-center">
+    <div className="px-4 py-3 grid grid-cols-[1fr_auto] items-center gap-x-3 gap-y-2 border-b border-line last:border-b-0">
+      <div className="min-w-0 col-span-2">
+        <p className="text-[14px] font-semibold text-ink leading-snug line-clamp-2">{cartItem.name}</p>
+        {detail && <p className="text-[12px] text-ink-3 leading-snug truncate">{detail}</p>}
+      </div>
+      <div className="flex w-fit items-center h-11 rounded-lg border border-line overflow-hidden shrink-0">
         <button
-          onClick={() => removeItem(cartItem.itemId, cartItem.selectedVariation?.id)}
-          className="w-full h-full text-white font-bold flex flex-col items-center justify-center hover:bg-rose-700 transition-colors"
+          onClick={() => decrementItem(cartItem.itemId, cartItem.selectedVariation?.id, cartItemKey(cartItem))}
+          className={`${stepBtn} ${lastOne ? 'text-danger hover:text-danger hover:bg-danger/10' : ''}`}
+          aria-label={lastOne ? `Remove ${accessibleName}` : `One less ${accessibleName}`}
         >
-          <span className="material-symbols-outlined mb-1">delete</span>
-          <span className="text-[10px] uppercase tracking-wider">Delete</span>
+          {lastOne ? <Trash2 className="w-4 h-4" /> : <Minus className="w-4 h-4" />}
+        </button>
+        <span className="w-7 text-center text-[14px] font-semibold text-ink tabular-nums">{cartItem.quantity}</span>
+        <button
+          onClick={() => incrementItem(cartItem.itemId, cartItem.selectedVariation?.id, cartItemKey(cartItem))}
+          className={stepBtn}
+          aria-label={`One more ${accessibleName}`}
+        >
+          <Plus className="w-4 h-4" />
         </button>
       </div>
-
-      {/* Foreground Content */}
-      <div
-        className={`relative bg-white py-4 px-6 transition-transform duration-300 ease-out ${swiped ? '-translate-x-24' : 'translate-x-0'}`}
-        onTouchStart={onTouchStart}
-        onTouchMove={onTouchMove}
-        onTouchEnd={onTouchEnd}
-      >
-        <div className="flex justify-between items-start mb-2">
-          <div>
-            <h4 className="text-[16px] font-bold text-[#0F172A]">{cartItem.name}</h4>
-            {cartItem.selectedVariation?.name && (
-              <span className="text-[13px] text-[#64748B] font-medium">{cartItem.selectedVariation.name}</span>
-            )}
-          </div>
-          <span className="font-mono text-[16px] font-bold text-[#0F172A]">{formatPKR(cartItem.subtotal)}</span>
-        </div>
-        <div className="flex justify-between items-center mt-2">
-          <div className="flex flex-wrap gap-2">
-            {cartItem.selectedAddOns.map((addon: any) => (
-              <span key={addon.id} className="bg-[#F1F5F9] border border-[#CBD5E1] text-[11px] font-bold text-[#475569] px-2 py-0.5 rounded-md uppercase">
-                +{addon.name}
-              </span>
-            ))}
-          </div>
-          <div className="flex items-center gap-2 shrink-0 ml-2">
-            <div className="flex items-center bg-[#F8FAFC] rounded-full border border-[#CBD5E1] h-9 px-1">
-              <button onClick={() => decrementItem(cartItem.itemId, cartItem.selectedVariation?.id)} className="w-7 h-7 flex items-center justify-center hover:bg-[#E2E8F0] rounded-full text-[#0F172A]">
-                <span className="material-symbols-outlined text-sm">remove</span>
-              </button>
-              <span className="font-mono text-sm px-3 font-bold text-[#0F172A]">{cartItem.quantity}</span>
-              <button onClick={() => incrementItem(cartItem.itemId, cartItem.selectedVariation?.id)} className="w-7 h-7 flex items-center justify-center hover:bg-[#E2E8F0] rounded-full text-[#0F172A]">
-                <span className="material-symbols-outlined text-sm">add</span>
-              </button>
-            </div>
-            {/* Desktop delete button */}
-            <button
-              onClick={() => removeItem(cartItem.itemId, cartItem.selectedVariation?.id)}
-              className="w-9 h-9 hidden lg:flex items-center justify-center hover:bg-rose-50 rounded-full text-rose-600 border border-transparent hover:border-rose-200 transition-all"
-            >
-              <span className="material-symbols-outlined text-sm">delete</span>
-            </button>
-          </div>
-        </div>
-      </div>
+      <span className="text-right text-[14px] font-semibold text-ink tabular-nums shrink-0">
+        {formatPKR(cartItem.subtotal)}
+      </span>
     </div>
   );
 }
@@ -149,6 +109,12 @@ function OrderEntryPageContent() {
   const setCustomer = useCartStore(s => s.setCustomer);
   const [customerPickerOpen, setCustomerPickerOpen] = useState(false);
 
+  const waiterId = useCartStore(s => s.waiterId);
+  const waiterName = useCartStore(s => s.waiterName);
+  const waiterColor = useCartStore(s => s.waiterColor);
+  const setWaiter = useCartStore(s => s.setWaiter);
+  const [waiterPickerOpen, setWaiterPickerOpen] = useState(false);
+
   const setExistingOrderData = useCartStore(s => s.setExistingOrderData);
   const setExistingItems = useCartStore(s => s.setExistingItems);
 
@@ -166,7 +132,7 @@ function OrderEntryPageContent() {
         const serverId = useViews.getState().orders[paymentOrderId]?.serverId;
         if (!serverId) return;
         try {
-          const res = await fetch(`${process.env.NEXT_PUBLIC_API_URL || 'http://localhost:3001'}/api/orders/${serverId}`, {
+          const res = await fetch(`${API_URL}/api/orders/${serverId}`, {
             headers: { 'Authorization': `Bearer ${getToken()}` }
           });
           if (res.ok) {
@@ -224,7 +190,6 @@ function OrderEntryPageContent() {
   const handleToggleAvailability = async (item: CachedMenuItem, nextAvailable: boolean) => {
     setTogglingItemId(item.id);
     try {
-      const API_URL = process.env.NEXT_PUBLIC_API_URL ?? 'http://localhost:3001';
       const res = await fetch(`${API_URL}/api/v1/menu/items/${item.id}/availability`, {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${getToken()}` },
@@ -249,26 +214,27 @@ function OrderEntryPageContent() {
 
   const [viewMode, setViewMode] = useState<ViewMode>('grid');
 
-  const [cartWidthPercent, setCartWidthPercent] = useState(42);
+  const [cartWidthPercent, setCartWidthPercent] = useState(32);
   const [isResizing, setIsResizing] = useState(false);
 
   useEffect(() => {
     const savedWidth = localStorage.getItem('pos_cart_width_percent');
-    if (savedWidth) setCartWidthPercent(parseFloat(savedWidth));
+    const width = Number(savedWidth);
+    if (savedWidth && Number.isFinite(width)) setCartWidthPercent(Math.max(28, Math.min(48, width)));
   }, []);
 
   useEffect(() => {
     if (!isResizing) return;
     const handlePointerMove = (e: PointerEvent) => {
       const newPercent = ((window.innerWidth - e.clientX) / window.innerWidth) * 100;
-      if (newPercent > 25 && newPercent < 60) {
+      if (newPercent >= 28 && newPercent <= 48) {
         setCartWidthPercent(newPercent);
       }
     };
     const handlePointerUp = (e: PointerEvent) => {
       setIsResizing(false);
       const newPercent = ((window.innerWidth - e.clientX) / window.innerWidth) * 100;
-      if (newPercent > 25 && newPercent < 60) {
+      if (newPercent >= 28 && newPercent <= 48) {
         localStorage.setItem('pos_cart_width_percent', newPercent.toString());
       } else {
         localStorage.setItem('pos_cart_width_percent', cartWidthPercent.toString());
@@ -283,16 +249,52 @@ function OrderEntryPageContent() {
   }, [isResizing, cartWidthPercent]);
 
   useEffect(() => {
-    const saved = localStorage.getItem('pos_view_mode') as ViewMode | null;
-    if (saved) setViewMode(saved);
+    // 'pos_menu_layout', NOT 'pos_view_mode'. That key belongs to lib/view-mode.ts
+    // (signed-in-without-shift), and the two features were sharing it: opening a
+    // shift calls removeItem('pos_view_mode'), silently wiping the cashier's menu
+    // layout, and choosing 'Continue Without Shift' wrote '1' into it, which then
+    // loaded back here as a layout name that doesn't exist.
+    const saved = localStorage.getItem('pos_menu_layout') as ViewMode | null;
+    if (saved === 'grid' || saved === 'list') setViewMode(saved);
   }, []);
 
   const handleViewChange = (mode: ViewMode) => {
     setViewMode(mode);
-    localStorage.setItem('pos_view_mode', mode);
+    localStorage.setItem('pos_menu_layout', mode);
   };
 
   const [isCartDrawerOpen, setIsCartDrawerOpen] = useState(false);
+
+  // What the checkout is billing, captured at the moment it OPENS.
+  //
+  // The modal used to be gated on `isPaymentOpen && paymentOrderId` and read
+  // `paymentOrderId` live. PaymentModal calls clearCart() the instant a payment
+  // succeeds — which sets paymentOrderId to null — so the gate went false and
+  // the modal UNMOUNTED in the middle of its own success: the receipt screen
+  // never rendered, "Done" could never be tapped, and so onSuccess (clear the
+  // order, go Home) never ran. The cashier was left looking at the order they
+  // had just charged, marked SENT, beside a "select an order type" warning,
+  // with no way to print or send the receipt. Freezing these at open time keeps
+  // the modal alive through its success state.
+  const [checkout, setCheckout] = useState<{
+    orderId: string; orderNumber?: string; items: any[]; summary: string;
+  } | null>(null);
+
+  /** Open the checkout against a specific order id, snapshotting what it bills. */
+  const openCheckout = (orderId: string, orderNumber?: string | null) => {
+    const s = useCartStore.getState();
+    const items = [...s.existingItems, ...s.cart];
+    setCheckout({
+      orderId,
+      orderNumber: orderNumber ?? paymentOrderNumber ?? undefined,
+      items,
+      summary: [
+        ...s.existingItems.map((c: any) => `${c.quantity}x ${c.itemName || c.item?.name}`),
+        ...s.cart.map((c: any) => `${c.quantity}x ${c.name}`),
+      ].join(' · '),
+    });
+    setIsPaymentOpen(true);
+  };
 
   const [confirmNewOrderOpen, setConfirmNewOrderOpen] = useState(false);
   // Fix #5: clear-cart confirmation via ConfirmModal instead of confirm()
@@ -341,8 +343,22 @@ function OrderEntryPageContent() {
     clearCartDraft().catch(console.error);
   };
 
+  // An existing order is read from the local view store, which POSLayout
+  // rebuilds from IndexedDB on every full page load. Offline, every screen
+  // change IS a full page load, so this screen mounted before the store was
+  // filled, missed the order, fell back to the network, and opened
+  // "Collect payment" on an empty PKR 0 cart. Wait for the store instead.
+  const viewsReady = useViews((s) => s.isReady);
+  const waitForViews =
+    !!searchParams.get('orderId') && !searchParams.get('heldOrderId') &&
+    searchParams.get('isHeld') !== 'true' && !viewsReady;
+
   // Strict Cart Mount Rules
   useEffect(() => {
+    if (waitForViews) {
+      useCartStore.getState().clearCart();
+      return;
+    }
     const existingOrderId = searchParams.get('orderId');
     const heldOrderIdParam = searchParams.get('heldOrderId');
     const isHeld = searchParams.get('isHeld') === 'true' || !!heldOrderIdParam;
@@ -351,22 +367,26 @@ function OrderEntryPageContent() {
     const idToLoad = heldOrderIdParam || existingOrderId;
 
     if (!idToLoad) {
-      // RULE 1: FRESH ORDER — unless a draft was saved for exactly this
-      // situation (a break interruption, or a reload/crash mid-order):
-      // offer to restore it instead of silently discarding in-progress
-      // work. Cart items live only in memory until ORDER_SENT_TO_KITCHEN,
-      // so this is the only durability a not-yet-sent order has.
-      loadCartDraft().then((draft) => {
-        if (draft?.cart?.length) {
-          setDraftPrompt(draft);
-        } else {
-          useCartStore.getState().clearCart();
-          applyFreshOrderParams();
-        }
-      }).catch(() => {
-        useCartStore.getState().clearCart();
-        applyFreshOrderParams();
-      });
+      // RULE 1: FRESH ORDER — clear SYNCHRONOUSLY, first, always.
+      //
+      // This used to clear only inside loadCartDraft()'s `.then()`. An
+      // IndexedDB read is not instant, so until it resolved the screen was
+      // rendered AND interactive with the previous order still in the store —
+      // its paymentOrderId, its existingItems, the lot. Tapping a menu item in
+      // that window appended it to the order that had just been paid for. The
+      // architecture's own rule is "new order (no orderId param) → ALWAYS
+      // clearCart() on mount", and the async placement quietly broke it.
+      useCartStore.getState().clearCart();
+      applyFreshOrderParams();
+
+      // Then offer to restore a draft saved for exactly this situation (a
+      // break interruption, or a reload/crash mid-order). Cart items live only
+      // in memory until ORDER_SENT_TO_KITCHEN, so this is the only durability
+      // a not-yet-sent order has — but it's an offer, made on top of a clean
+      // slate, not a reason to delay clearing one.
+      loadCartDraft()
+        .then((draft) => { if (draft?.cart?.length) setDraftPrompt(draft); })
+        .catch(() => {});
       return;
     }
 
@@ -382,16 +402,26 @@ function OrderEntryPageContent() {
           toast.error('Held order not found');
           return;
         }
-        useCartStore.setState({ cart: order.cart || [] });
+        // holdOrder() below also captures tableId/tableLabel/orderType — a
+        // held dine-in order used to come back as "no table selected" with
+        // no order type, forcing the cashier to redo everything except the
+        // items (and re-tripping the CHARGE-greyed-out guard, since
+        // canSubmitOrder requires orderType to be set).
+        useCartStore.setState({
+          cart: order.cart || [],
+          orderType: order.orderType || 'DINE_IN',
+          selectedTableId: order.tableId ?? null,
+          selectedTableLabel: order.tableLabel ?? null,
+        });
         useCartStore.getState().setSourceOrderId(order.id);
         setHeldOrderId(order.id);
-        
+
         // After loading, delete the held order record so it cannot be double-loaded
         getDB().heldOrders.delete(order.id).catch(console.error);
 
         if (searchParams.get('checkout') === 'true') {
           setPaymentOrderId(order.id);
-          setIsPaymentOpen(true);
+          openCheckout(order.id, order.orderNumber);
         }
       }).catch(() => toast.error('Failed to load local held order'));
     } else {
@@ -406,7 +436,9 @@ function OrderEntryPageContent() {
       // on an empty "no table selected" screen. Every order Tickets/Home can
       // link to is already in this store (that's what they render from), so
       // this is also just fewer round trips for the common case.
-      const tracked = useViews.getState().orders[idToLoad];
+      // Tickets and Tables link by whichever id they hold; a synced order's
+      // server id maps back to its local key here.
+      const tracked = useViews.getState().orders[resolveLocalOrderId(idToLoad)];
       if (tracked) {
         useCartStore.setState({
           existingOrderData: tracked,
@@ -432,14 +464,14 @@ function OrderEntryPageContent() {
           useCartStore.getState().setCustomer({ id: tracked.customerId, name: tracked.customerName || 'Customer' });
         }
         if (searchParams.get('checkout') === 'true') {
-          setIsPaymentOpen(true);
+          openCheckout(tracked.id, tracked.orderNumber);
         }
         return;
       }
 
       // Not tracked locally (e.g. a very old order from before this
       // terminal's view store existed) — fall back to the network.
-      fetch(`${process.env.NEXT_PUBLIC_API_URL || 'http://localhost:3001'}/api/orders/${idToLoad}`, {
+      fetch(`${API_URL}/api/orders/${idToLoad}`, {
         headers: { 'Authorization': `Bearer ${getToken()}` }
       })
         .then(r => { if (!r.ok) throw new Error(`HTTP ${r.status}`); return r.json(); })
@@ -462,12 +494,17 @@ function OrderEntryPageContent() {
             useCartStore.getState().setCustomer({ id: order.customerId, name: 'Customer' });
           }
           if (searchParams.get('checkout') === 'true') {
-            setIsPaymentOpen(true);
+            openCheckout(order.id, order.orderNumber);
           }
         })
-        .catch(() => toast.error('Failed to load order for editing'));
+        .catch(() => toast.error(
+          navigator.onLine === false
+            ? 'This order isn’t on this terminal, and there’s no connection to load it.'
+            : 'Failed to load order for editing',
+        ));
     }
-  }, [searchParams]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [searchParams, waitForViews]);
 
   // Guard against browser refresh/close
   useEffect(() => {
@@ -495,17 +532,16 @@ function OrderEntryPageContent() {
     return items;
   }, [menuItems, activeCategoryId, debouncedSearch]);
 
-  const gridColsClass = viewMode === 'compact' ? 'grid-cols-1' :
-    viewMode === 'detailed' ? 'grid-cols-1 xl:grid-cols-2 gap-4' :
-      viewMode === 'large' ? 'grid-cols-1 md:grid-cols-2 lg:grid-cols-2 xl:grid-cols-3' :
-        viewMode === 'minimal' ? 'grid-cols-2 md:grid-cols-3 lg:grid-cols-3 xl:grid-cols-4 gap-2' :
-          'grid-cols-2 md:grid-cols-3 lg:grid-cols-3 xl:grid-cols-4';
+  const cartQuantities = useMemo(() => cart.reduce<Record<string, number>>((quantities, item) => {
+    quantities[item.itemId] = (quantities[item.itemId] ?? 0) + item.quantity;
+    return quantities;
+  }, {}), [cart]);
 
   const [selectedItem, setSelectedItem] = useState<CachedMenuItem | null>(null);
 
   const handleItemTap = (item: CachedMenuItem) => {
-    if (!item.isAvailable) return;
-    if (item.variations && item.variations.length > 0) {
+    if (item.isAvailable === false) return;
+    if (item.variations?.length || item.addOns?.length) {
       setSelectedItem(item);
     } else {
       addItem({
@@ -536,8 +572,23 @@ function OrderEntryPageContent() {
   // "Take a Break" (POSTopBar.tsx) and an accidental reload hand the
   // in-progress order back on the restore prompt above, instead of losing it.
   useEffect(() => {
-    if (paymentOrderId || heldOrderId || draftPrompt) return;
     const handler = setTimeout(() => {
+      // An order that has left the builder — charged, sent to the kitchen, or
+      // held — must DROP its draft, not just stop updating it.
+      //
+      // This guard used to sit at the top of the effect and skip it entirely,
+      // which meant the clear branch below never ran once paymentOrderId was
+      // set. handleCharge() sets it the moment CHARGE is tapped, so every
+      // completed order left its items sitting in the single draft slot
+      // forever — and the next brand-new order found them and offered to
+      // "restore" the order that had just been paid for. That is exactly the
+      // long-standing "previous order's items carry over to a new order"
+      // report.
+      if (paymentOrderId || heldOrderId) {
+        clearCartDraft().catch(console.error);
+        return;
+      }
+      if (draftPrompt) return; // a restore offer is on screen; don't race it
       if (cart.length > 0) {
         saveCartDraft({
           cart, orderType, selectedTableId, selectedTableLabel,
@@ -734,6 +785,13 @@ function OrderEntryPageContent() {
         addOns: item.selectedAddOns?.map(a => ({ id: a.id, name: a.name, price: a.price })) ?? null,
       });
     }
+
+    // The waiter parked on the cart becomes a real WAITER_ASSIGNED event now
+    // that there is an order to attach it to. Through commands, so it applies
+    // locally at once and the outbox ships it — this works offline.
+    if (waiterId) {
+      await commands.assignWaiter(localId, waiterId, waiterName, waiterColor);
+    }
     await commands.sendToKitchen(localId);
 
     // Tickets/Home now read live orders straight from lib/core/views.ts
@@ -788,7 +846,7 @@ function OrderEntryPageContent() {
       
       // Online sync if possible
       if (navigator.onLine && session.token) {
-        fetch(`${process.env.NEXT_PUBLIC_API_URL || 'http://localhost:3001'}/api/orders/held`, {
+        fetch(`${API_URL}/api/orders/held`, {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
@@ -825,7 +883,7 @@ function OrderEntryPageContent() {
   };
 
   const handleCharge = async () => {
-    if (cart.length === 0) return;
+    if (cart.length === 0 && existingItems.length === 0) return;
     // Fix #4: mutex — prevent double-create
     if (chargeLoading) return;
     if (!canSubmitOrder) {
@@ -873,9 +931,21 @@ function OrderEntryPageContent() {
           });
         }
 
+        // The waiter parked on the cart becomes a real WAITER_ASSIGNED event now
+        // that there is an order to attach it to. Through commands, so it applies
+        // locally at once and the outbox ships it — this works offline.
+        if (waiterId) {
+          await commands.assignWaiter(localId, waiterId, waiterName, waiterColor);
+        }
+
         setPaymentOrderId(localId);
         setPaymentOrderNumber(orderNumber);
-        setIsPaymentOpen(true);
+        // Charging directly skips Send to Kitchen by design, but the kitchen
+        // still needs to know what to cook — PaymentModal prints a KOT the
+        // moment payment succeeds (see its `sentToKitchen` prop below), keyed
+        // off this order genuinely being PENDING right now.
+        setOrderStatus('PENDING');
+        openCheckout(localId, orderNumber);
 
         const isHeld = searchParams.get('isHeld') === 'true';
         const rawOrderId = searchParams.get('orderId');
@@ -910,6 +980,23 @@ function OrderEntryPageContent() {
           if (!useViews.getState().orders[targetId]) {
             targetId = seedServerOrder(existingOrderData) || targetId;
           }
+          // These new lines need their own ticket only if the order already
+          // went to the kitchen once (mirrors sendToKitchen's own append
+          // branch above). If it never did — still PENDING — nothing has
+          // been printed for it yet at all, so let PaymentModal's
+          // `sentToKitchen` print one ticket for the whole merged order the
+          // moment payment succeeds, instead of double-ticketing here.
+          if (orderStatus !== 'PENDING') {
+            const sessionObj = JSON.parse(localStorage.getItem('pos_session') ?? '{}');
+            printKOT(
+              {
+                orderNumber: existingOrderData?.orderNumber || paymentOrderNumber || `#${paymentOrderId?.slice(-6)}`,
+                tokenNumber: existingOrderData?.tokenNumber,
+                createdAt: new Date().toISOString(),
+              },
+              orderType || 'DINE_IN', sessionObj, cart, orderNote,
+            );
+          }
           await commands.appendItems(targetId, cart.map(item => ({
             itemId: item.itemId,
             itemName: item.name,
@@ -921,7 +1008,7 @@ function OrderEntryPageContent() {
             addOns: item.selectedAddOns?.map(a => ({ id: a.id, name: a.name, price: a.price })) ?? null,
           })));
         }
-        setIsPaymentOpen(true);
+        openCheckout(paymentOrderId!, paymentOrderNumber);
       } catch (err) {
         console.error('Failed to append items before charge', err);
         toast.error('Could not add the items — please retry.');
@@ -929,7 +1016,7 @@ function OrderEntryPageContent() {
         setChargeLoading(false);
       }
     } else {
-      setIsPaymentOpen(true);
+      openCheckout(paymentOrderId!, paymentOrderNumber);
     }
   };
 
@@ -944,51 +1031,83 @@ function OrderEntryPageContent() {
   const needsTable = orderType === 'DINE_IN' && !selectedTableId;
   const canSubmitOrder = !!orderType && !needsTable;
 
+  // Nothing on this order at all — neither already sent nor waiting to be.
+  const orderEmpty = cart.length === 0 && existingItems.length === 0;
+
+  const actionBtnCls =
+    'h-11 border border-line-strong bg-surface text-ink rounded-lg text-[12px] font-bold ' +
+    'flex items-center justify-center gap-1 shadow-sm transition-colors ' +
+    'enabled:hover:bg-sunken disabled:opacity-40 disabled:cursor-not-allowed';
+
+  // Dine-in/Takeaway/Delivery — shared by both places it renders (see
+  // centerSlot below). At ~286px unwrapped, this doesn't fit POSTopBar's
+  // center slot on a phone or tablet portrait (the header's left+right
+  // slots already claim most of the width) — centerSlot only clips
+  // overflow, it doesn't scroll it, so this was rendering with "Takeaway"/
+  // "Delivery" silently cut off (phone) or tightly squeezed (~768px tablet)
+  // with no way to reach the rest. Hidden in the header below lg; rendered
+  // again, full-width and uncramped, inline in the page body.
+  const orderTypeButtons = (
+    <>
+      <button
+        onClick={() => {
+          setOrderType('DINE_IN');
+          // Nothing to lose yet — send straight to table selection, same
+          // as Home's "New Order" card. If items are already in the cart
+          // (order type changed mid-build), stay put and let the inline
+          // banner below prompt for a table instead of risking losing them.
+          if (!selectedTableId && cart.length === 0) {
+            router.push('/pos/tables');
+          }
+        }}
+        className={`flex-1 lg:flex-none min-h-11 px-3 sm:px-4 py-1.5 text-sm font-semibold rounded-lg transition-colors ${orderType === 'DINE_IN' ? 'bg-white text-ink shadow-sm' : 'text-ink-3 hover:text-ink'}`}
+      >Dine-in</button>
+      <button onClick={() => setOrderType('TAKEAWAY')} className={`flex-1 lg:flex-none min-h-11 px-3 sm:px-4 py-1.5 text-sm font-semibold rounded-lg transition-colors ${orderType === 'TAKEAWAY' ? 'bg-white text-ink shadow-sm' : 'text-ink-3 hover:text-ink'}`}>Takeaway</button>
+      <button onClick={() => setOrderType('DELIVERY')} className={`flex-1 lg:flex-none min-h-11 px-3 sm:px-4 py-1.5 text-sm font-semibold rounded-lg transition-colors ${orderType === 'DELIVERY' ? 'bg-white text-ink shadow-sm' : 'text-ink-3 hover:text-ink'}`}>Delivery</button>
+    </>
+  );
+
   useTopBar({
-    pageTitle: paymentOrderId ? `Edit Order` : (selectedTableLabel ? `New Order — ${selectedTableLabel}` : 'New Order — No table selected'),
+    // The header used to state the same three facts up to three times each: the
+    // title said "New Order — No table selected", then a NEW ORDER pill, a
+    // NO TABLE SELECTED pill, a TAKEAWAY pill and a GUESTS pill sat under it,
+    // and the order-type segmented control beside it said the type a third
+    // time. Each thing is said once now, in the place that can act on it: the
+    // type in its own control, the table as a pill (only when it's a dine-in
+    // concern), the party size only when it isn't the default of one.
+    pageTitle: paymentOrderId ? 'Edit Order' : 'New Order',
+    // One plain line, not a row of capital-letter pills: "Table T-4 ·
+    // 2 guests", "Takeaway", or a warning in words when dine-in has no table.
     breadcrumb: (
-      <div className="flex items-center gap-1.5 flex-wrap">
-        <span className="px-2 py-0.5 rounded-md bg-[#F1F5F9] border border-[#E2E8F0] text-[10px] font-bold text-[#475569] uppercase tracking-wider">{orderIdDisplay}</span>
-        <span className={`px-2 py-0.5 rounded-md border text-[10px] font-bold uppercase tracking-wider ${selectedTableLabel ? 'bg-[#F1F5F9] border-[#E2E8F0] text-[#475569]' : 'bg-amber-50 border-amber-200 text-[#B45309]'}`}>{tableDisplay}</span>
-        <span className="px-2 py-0.5 rounded-md bg-[#F1F5F9] border border-[#E2E8F0] text-[10px] font-bold text-[#475569] uppercase tracking-wider">{orderTypeDisplay}</span>
-        <span className="px-2 py-0.5 rounded-md bg-[#F1F5F9] border border-[#E2E8F0] text-[10px] font-bold text-[#475569] uppercase tracking-wider">{guestCount} {parseInt(guestCount) === 1 ? 'guest' : 'guests'}</span>
-      </div>
+      <span>
+        {[
+          paymentOrderId ? orderIdDisplay : null,
+          orderType === 'DINE_IN' ? null : orderType === 'TAKEAWAY' ? 'Takeaway' : orderType === 'DELIVERY' ? 'Delivery' : null,
+          orderType === 'DINE_IN' && selectedTableLabel ? tableDisplay : null,
+          orderType === 'DINE_IN' && selectedTableLabel && parseInt(guestCount) > 1 ? `${guestCount} guests` : null,
+        ].filter(Boolean).join(' · ')}
+        {orderType === 'DINE_IN' && !selectedTableLabel && <span className="text-warn font-medium">No table chosen</span>}
+      </span>
     ),
     showBackButton: true,
     backPath: '/pos/tables',
     centerSlot: (
-      <div className="flex bg-[#F1F5F9] border border-[#CBD5E1] p-1 rounded-xl">
-        <button
-          onClick={() => {
-            setOrderType('DINE_IN');
-            // Nothing to lose yet — send straight to table selection, same
-            // as Home's "New Order" card. If items are already in the cart
-            // (order type changed mid-build), stay put and let the inline
-            // banner below prompt for a table instead of risking losing them.
-            if (!selectedTableId && cart.length === 0) {
-              router.push('/pos/tables');
-            }
-          }}
-          className={`px-4 py-1.5 text-sm font-bold rounded-lg transition-colors ${orderType === 'DINE_IN' ? 'bg-white text-[#0F172A] shadow-sm' : 'text-[#64748B] hover:text-[#0F172A]'}`}
-        >Dine-in</button>
-        <button onClick={() => setOrderType('TAKEAWAY')} className={`px-4 py-1.5 text-sm font-bold rounded-lg transition-colors ${orderType === 'TAKEAWAY' ? 'bg-white text-[#0F172A] shadow-sm' : 'text-[#64748B] hover:text-[#0F172A]'}`}>Takeaway</button>
-        <button onClick={() => setOrderType('DELIVERY')} className={`px-4 py-1.5 text-sm font-bold rounded-lg transition-colors ${orderType === 'DELIVERY' ? 'bg-white text-[#0F172A] shadow-sm' : 'text-[#64748B] hover:text-[#0F172A]'}`}>Delivery</button>
+      // lg, not sm: even with POSTopBar's left-slot width cap, this 3-button
+      // group (~286px unwrapped) is still tight in the shared header at
+      // tablet-portrait widths (~768px) once the avatar cluster also has its
+      // share — the full-width inline copy below (lg:hidden) stays legible
+      // through phone AND tablet portrait; only larger/landscape screens get
+      // the compact header version.
+      <div className="hidden lg:flex bg-sunken border border-line-strong p-1 rounded-xl">
+        {orderTypeButtons}
       </div>
-    ),
-    rightActions: (
-      <button
-        onClick={holdOrder}
-        disabled={cart.length === 0}
-        className="flex items-center justify-center px-4 h-10 rounded-lg bg-[#F1F5F9] hover:bg-[#E2E8F0] transition-colors border border-[#CBD5E1] text-[#0F172A] font-bold text-[13px] tracking-wide disabled:opacity-50 disabled:cursor-not-allowed shadow-sm"
-      >
-        <span className="material-symbols-outlined mr-2 text-[18px]">pause</span>
-        HOLD
-      </button>
     )
+    // No Hold here: the order panel has it, next to Clear. Two copies of the
+    // same button a screen apart was part of what made this screen busy.
   });
 
   return (
-    <div className="flex flex-col h-full select-none bg-[#F8FAFC] text-[#0F172A] overflow-hidden font-body-md">
+    <div className="flex flex-col h-full select-none bg-canvas text-ink overflow-hidden font-body-md">
       <ConfirmModal
         isOpen={promptContinueOpen}
         title="Continue Order?"
@@ -1028,311 +1147,187 @@ function OrderEntryPageContent() {
         className="flex flex-col lg:flex-row flex-1 overflow-hidden"
         style={{ '--cart-width': `${cartWidthPercent}%` } as React.CSSProperties}
       >
-        {/* LEFT - MENU BROWSER */}
-        <section className="w-full lg:flex-1 flex flex-col bg-[#F8FAFC] relative overflow-hidden">
-          {/* Category Bar */}
-          <div className="relative shrink-0">
-            <div className="h-[52px] bg-white border-b border-[#E2E8F0] flex items-center px-4 gap-2 overflow-x-auto no-scrollbar relative z-10">
-              <button
-                onClick={() => setActiveCategoryId(null)}
-                className={`px-4 h-9 rounded-full text-[14px] font-semibold whitespace-nowrap transition-colors ${!activeCategoryId ? 'bg-[var(--pos-primary,#F59E0B)] text-white shadow-sm' : 'border border-[#CBD5E1] bg-[#F8FAFC] text-[#64748B] hover:bg-[#F1F5F9] hover:text-[#0F172A]'}`}
-              >
-                All
-              </button>
-              {categories.map(cat => (
-                <button
-                  key={cat.id}
-                  onClick={() => setActiveCategoryId(cat.id)}
-                  className={`px-4 h-9 rounded-full text-[14px] font-semibold whitespace-nowrap transition-colors ${activeCategoryId === cat.id ? 'bg-[var(--pos-primary,#F59E0B)] text-white shadow-sm' : 'border border-[#CBD5E1] bg-[#F8FAFC] text-[#64748B] hover:bg-[#F1F5F9] hover:text-[#0F172A]'}`}
-                >
-                  {cat.name}
-                </button>
-              ))}
-            </div>
-            {/* Fade right edge */}
-            <div className="absolute right-0 top-0 bottom-0 w-12 bg-gradient-to-l from-[#F8FAFC] to-transparent pointer-events-none z-20" />
-          </div>
+        <MenuBrowser
+          categories={categories} items={filteredItems} loading={menuLoading}
+          search={searchQuery} onSearch={setSearchQuery}
+          category={activeCategoryId} onCategory={setActiveCategoryId}
+          view={viewMode} onView={handleViewChange}
+          quantities={cartQuantities} onTap={handleItemTap}
+          onAvailability={canToggleAvailability ? handleToggleAvailability : undefined}
+          togglingId={togglingItemId} orderTypeControl={orderTypeButtons}
+        />
 
-          {/* Search Bar & View Toggle */}
-          <div className="p-3 border-b border-[#E2E8F0] bg-[#F8FAFC] flex gap-2 items-center">
-            <div className="flex-1 flex items-center gap-2 bg-white border border-[#CBD5E1] rounded-xl px-4 h-10 transition-colors focus-within:border-[var(--pos-primary,#F59E0B)] shadow-sm">
-              <span className="material-symbols-outlined text-[#94A3B8] text-[18px]">search</span>
-              <input
-                value={searchQuery}
-                onChange={e => setSearchQuery(e.target.value)}
-                placeholder="Search menu items..."
-                className="bg-transparent border-none outline-none text-[14px] text-[#0F172A] flex-1 placeholder:text-[#94A3B8]"
-              />
-              {searchQuery && (
-                <button onClick={() => setSearchQuery('')} className="flex items-center justify-center text-[#64748B] hover:text-[#0F172A] transition-colors">
-                  <span className="material-symbols-outlined text-[18px]">close</span>
-                </button>
-              )}
-            </div>
-
-            {/* View Toggle */}
-            <div className="flex items-center bg-[#F1F5F9] rounded-lg border border-[#CBD5E1] p-1 shrink-0 h-10 relative">
-              <button
-                onClick={() => handleViewChange('grid')}
-                className={`w-8 h-full rounded flex items-center justify-center transition-colors ${viewMode === 'grid' ? 'bg-white text-[#0F172A] shadow-sm' : 'text-[#64748B] hover:text-[#0F172A]'}`}
-                title="Grid View"
-              >
-                <span className="material-symbols-outlined text-[18px]">grid_view</span>
-              </button>
-              <button
-                onClick={() => handleViewChange('compact')}
-                className={`w-8 h-full rounded flex items-center justify-center transition-colors ${viewMode === 'compact' ? 'bg-white text-[#0F172A] shadow-sm' : 'text-[#64748B] hover:text-[#0F172A]'}`}
-                title="Compact View"
-              >
-                <span className="material-symbols-outlined text-[18px]">view_list</span>
-              </button>
-              <button
-                onClick={() => handleViewChange('large')}
-                className={`w-8 h-full rounded flex items-center justify-center transition-colors ${viewMode === 'large' ? 'bg-white text-[#0F172A] shadow-sm' : 'text-[#64748B] hover:text-[#0F172A]'}`}
-                title="Hero View"
-              >
-                <span className="material-symbols-outlined text-[18px]">web_stories</span>
-              </button>
-            </div>
-          </div>
-
-          {/* Menu Grid — "All" groups items under a category divider per
-              section (a flat, undifferentiated grid of the whole menu was
-              genuinely hard to scan mid-service); picking one category
-              already narrows the grid to just that category, so a divider
-              there would just repeat the category chip above it. */}
-          <div className="flex-1 overflow-y-auto no-scrollbar p-3 pb-24 lg:pb-3">
-            {menuLoading ? (
-              <div className={`grid gap-2.5 content-start ${gridColsClass}`}>
-                {Array.from({ length: 12 }).map((_, i) => (
-                  <div key={i} className="bg-white border border-[#E2E8F0] rounded-2xl h-[220px] animate-pulse flex flex-col overflow-hidden">
-                    <div className="h-[120px] bg-[#F1F5F9]"></div>
-                    <div className="p-3 space-y-2">
-                      <div className="h-4 bg-[#E2E8F0] rounded w-3/4"></div>
-                      <div className="h-3 bg-[#E2E8F0] rounded w-1/2"></div>
-                    </div>
-                  </div>
-                ))}
-              </div>
-            ) : !activeCategoryId ? (
-              <div className="flex flex-col gap-7">
-                {categories.map(cat => {
-                  const catItems = filteredItems.filter(i => i.categoryId === cat.id);
-                  if (catItems.length === 0) return null;
-                  return (
-                    <section key={cat.id}>
-                      <div className="flex items-center gap-2.5 mb-3">
-                        <h3 className="text-[13px] font-bold text-[#0F172A] uppercase tracking-widest">{cat.name}</h3>
-                        <span className="text-[12px] font-bold text-[#94A3B8]">{catItems.length}</span>
-                        <div className="h-px flex-1 bg-[#E2E8F0]" />
-                      </div>
-                      <div className={`grid gap-2.5 content-start ${gridColsClass}`}>
-                        {catItems.map(item => (
-                          <MenuItemCard
-                            key={item.id}
-                            item={{ ...item, categoryName: cat.name }}
-                            cartQty={cart.filter(c => c.itemId === item.id).reduce((s, c) => s + c.quantity, 0)}
-                            onTap={handleItemTap}
-                            viewMode={viewMode}
-                            onToggleAvailable={canToggleAvailability ? handleToggleAvailability : undefined}
-                            isTogglingAvailable={togglingItemId === item.id}
-                          />
-                        ))}
-                      </div>
-                    </section>
-                  );
-                })}
-                {filteredItems.length === 0 && (
-                  <div className="text-center text-[#94A3B8] py-10 font-medium">No menu items match your search.</div>
-                )}
-              </div>
-            ) : (
-              <div className={`grid gap-2.5 content-start ${gridColsClass}`}>
-                {filteredItems.map(item => (
-                  <MenuItemCard
-                    key={item.id}
-                    item={{
-                      ...item,
-                      categoryName: categories.find(c => c.id === item.categoryId)?.name
-                    }}
-                    cartQty={cart.filter(c => c.itemId === item.id).reduce((s, c) => s + c.quantity, 0)}
-                    onTap={handleItemTap}
-                    viewMode={viewMode}
-                    onToggleAvailable={canToggleAvailability ? handleToggleAvailability : undefined}
-                    isTogglingAvailable={togglingItemId === item.id}
-                  />
-                ))}
-                {filteredItems.length === 0 && (
-                  <div className="col-span-full text-center text-[#94A3B8] py-10 font-medium">No menu items match your search.</div>
-                )}
-              </div>
-            )}
-          </div>
-        </section>
-
-        {/* Floating Mobile Cart Button */}
-        <div className="lg:hidden absolute bottom-4 left-4 right-4 z-40">
-          <button
-            onClick={() => setIsCartDrawerOpen(true)}
-            className="w-full bg-[var(--pos-primary,#F59E0B)] text-white h-14 rounded-2xl font-bold flex items-center justify-between px-6 shadow-lg active:scale-[0.98] transition-transform"
-          >
-            <div className="flex items-center gap-3">
-              <div className="bg-black/20 px-2.5 py-1 rounded-md text-sm shadow-inner flex items-center gap-1">
-                {existingItems.length > 0 ? (
-                  <>
-                    {existingItems.reduce((acc, c) => acc + c.quantity, 0)}
-                    {cart.length > 0 && (
-                      <span className="text-green-300 font-black">+{cart.reduce((acc, c) => acc + c.quantity, 0)}</span>
-                    )}
-                  </>
-                ) : (
-                  cart.reduce((acc, c) => acc + c.quantity, 0)
-                )}
-              </div>
-              <span className="tracking-wide">View Order</span>
-            </div>
-            <span className="text-lg tracking-tight">{formatPKR(combinedTotal)}</span>
+        {/* A reserved footer, never a floating control covering the last item. */}
+        {!orderEmpty && <div className="lg:hidden shrink-0 border-t border-line bg-surface p-3">
+          <button onClick={() => setIsCartDrawerOpen(true)} className="flex h-13 w-full items-center justify-between gap-3 rounded-lg bg-ink px-4 text-white">
+            <span className="flex items-center gap-3 text-sm font-semibold">
+              <span className="grid min-w-7 h-7 place-items-center rounded-md bg-white/15 px-1.5 tabular-nums">{cart.reduce((sum, item) => sum + item.quantity, 0) + existingItems.reduce((sum: number, item: any) => sum + (item.quantity || 0), 0)}</span>
+              View order
+            </span>
+            <span className="text-base font-semibold tabular-nums">{formatPKR(combinedTotal)}</span>
           </button>
-        </div>
-
-        {/* Drawer overlay for mobile */}
-        {isCartDrawerOpen && (
-          <div
-            className="fixed inset-0 bg-black/60 z-40 lg:hidden backdrop-blur-sm"
-            onClick={() => setIsCartDrawerOpen(false)}
-          />
-        )}
+        </div>}
 
         {/* RESIZER HANDLE */}
         <div
-          className="hidden lg:flex w-2 cursor-col-resize hover:bg-amber-100 active:bg-amber-200 items-center justify-center border-l border-r border-[#E2E8F0] z-50 shrink-0 relative transition-colors group"
+          className="hidden lg:flex w-2 cursor-col-resize hover:bg-brand/10 active:bg-brand/15 items-center justify-center border-l border-r border-line z-50 shrink-0 relative transition-colors group"
           onPointerDown={(e) => { e.preventDefault(); setIsResizing(true); }}
         >
-          <div className="w-0.5 h-10 bg-[#CBD5E1] group-hover:bg-[var(--pos-primary,#F59E0B)] rounded-full transition-colors" />
+          <div className="w-0.5 h-10 bg-hover group-hover:bg-brand rounded-full transition-colors" />
           <div className="absolute inset-y-0 -left-2 -right-2 z-10 cursor-col-resize" />
         </div>
 
-        {/* RIGHT - ORDER CART */}
-        <section className={`
-          fixed lg:relative inset-x-0 bottom-0 lg:inset-auto z-[110] lg:z-auto
-          w-full lg:w-[var(--cart-width)] h-[85vh] lg:h-auto shrink-0 flex flex-col bg-white 
-          border-t lg:border-t-0 border-[#E2E8F0]
-          transition-transform duration-300 ease-in-out
-          ${isCartDrawerOpen ? 'translate-y-0' : 'translate-y-full lg:translate-y-0'}
-          rounded-t-3xl lg:rounded-none shadow-2xl lg:shadow-none
-        `}>
-          {/* Mobile Drawer Handle */}
-          <div className="w-full h-10 flex items-center justify-center lg:hidden cursor-pointer shrink-0 border-b border-[#E2E8F0] bg-[#F8FAFC] rounded-t-3xl" onClick={() => setIsCartDrawerOpen(false)}>
-            <div className="w-12 h-1.5 bg-[#CBD5E1] rounded-full" />
-          </div>
-
-          {/* Cart Header */}
-          <div className="p-6 lg:p-6 pb-4 pt-4 lg:pt-6 bg-[#F8FAFC] border-b border-[#E2E8F0] shrink-0">
-            <div className="flex justify-between items-start mb-1">
-              <h2 className="text-[20px] font-bold text-[#0F172A] flex items-center gap-2">
-                Current Order
+        <OrderPanel open={isCartDrawerOpen} onClose={() => setIsCartDrawerOpen(false)}>
+          <button type="button" onClick={() => setIsCartDrawerOpen(false)} className="flex h-11 shrink-0 items-center justify-center gap-2 border-b border-line text-sm font-medium text-ink-2 lg:hidden"><X size={16} />Back to menu</button>
+          {/* Header: what this order is, and who it's for / who serves it. */}
+          <div className="px-4 pt-3.5 pb-3 border-b border-line shrink-0">
+            <div className="flex items-center justify-between gap-3">
+              <div className="flex items-baseline gap-2 min-w-0">
+                <h2 className="text-[17px] font-semibold text-ink">{existingItems.length > 0 ? 'Order' : 'New order'}</h2>
+                <span className="text-[13px] text-ink-3 tabular-nums whitespace-nowrap">
+                  {(() => {
+                    // Units, not lines: two of the same dish is "2 items".
+                    const units =
+                      cart.reduce((n, c) => n + (c.quantity || 0), 0) +
+                      existingItems.reduce((n: number, c: any) => n + (c.quantity || 0), 0);
+                    return units === 0 ? 'Empty' : `${units} ${units === 1 ? 'item' : 'items'}`;
+                  })()}
+                </span>
                 {cart.length > 0 && existingItems.length > 0 && (
-                  <span className="bg-[#10b981] text-white text-[12px] px-2 py-0.5 rounded-full font-bold shadow-sm animate-in zoom-in">
-                    +{cart.reduce((acc, c) => acc + c.quantity, 0)}
+                  <span className="h-5 px-1.5 rounded-md bg-ok/10 text-ok text-[11px] font-semibold tabular-nums">
+                    +{cart.reduce((acc, c) => acc + c.quantity, 0)} new
                   </span>
                 )}
-              </h2>
-              <button onClick={startNewOrder} className="bg-white text-[#475569] text-[12px] font-bold px-2.5 py-1 rounded border border-[#CBD5E1] uppercase tracking-wider hover:bg-[#F1F5F9] transition-colors shadow-sm">New Order</button>
-            </div>
-            <p className="text-[#64748B] text-[12px] font-medium mb-3">{cart.length === 0 && existingItems.length === 0 ? 'No items added yet' : `${cart.length + existingItems.length} items total`}</p>
-
-            {/* Customer attach — real customer search/create backed by
-                /api/customers, wired to the same customerId PaymentModal
-                already reads for loyalty point redemption. Previously
-                there was no way to attach a customer to a walk-in order at
-                all, so loyalty redemption only ever worked for orders that
-                arrived pre-tagged (e.g. from WhatsApp/QR). */}
-            {customerId ? (
-              <div className="flex items-center justify-between gap-2 bg-white border border-[#E2E8F0] rounded-xl px-3 py-2">
-                <button onClick={() => setCustomerPickerOpen(true)} className="flex items-center gap-2 min-w-0 text-left">
-                  <div className="w-6 h-6 rounded-full bg-[var(--pos-primary,#F59E0B)]/10 flex items-center justify-center text-[var(--pos-primary,#F59E0B)] font-bold text-[10px] shrink-0">
-                    {(customerName || 'C').charAt(0).toUpperCase()}
-                  </div>
-                  <span className="text-[13px] font-bold text-[#0F172A] truncate">{customerName || 'Customer'}</span>
-                </button>
-                <button onClick={() => setCustomer(null)} className="text-[#94A3B8] hover:text-[#DC2626] transition-colors shrink-0" title="Remove customer">
-                  <span className="material-symbols-outlined text-[16px]">close</span>
-                </button>
               </div>
-            ) : (
               <button
-                onClick={() => setCustomerPickerOpen(true)}
-                className="w-full flex items-center justify-center gap-1.5 py-2 rounded-xl border border-dashed border-[#CBD5E1] text-[#64748B] hover:text-[#0F172A] hover:border-[var(--pos-primary,#F59E0B)] hover:bg-white text-[12px] font-bold transition-all"
+                onClick={startNewOrder}
+                className="h-11 px-2.5 rounded-lg text-[12.5px] font-semibold text-ink-3 hover:bg-sunken hover:text-ink flex items-center gap-1.5 shrink-0"
+                title="Start a fresh order"
               >
-                <span className="material-symbols-outlined text-[16px]">person_add</span>
-                Attach Customer
+                <Plus className="w-3.5 h-3.5" /> New
               </button>
-            )}
+            </div>
+
+            {/* Customer and (dine-in) waiter, side by side: the same control
+                twice, so there's one thing to learn. Customer feeds loyalty
+                redemption in PaymentModal; waiter can be set while punching,
+                not only from the floor plan once an order exists. */}
+            <div className="mt-2.5 flex gap-2">
+              {customerId ? (
+                <div className="flex-1 min-w-0 h-11 pl-2 pr-1 flex items-center gap-2 rounded-lg bg-sunken border border-line">
+                  <button onClick={() => setCustomerPickerOpen(true)} className="flex items-center gap-2 min-w-0 flex-1 text-left">
+                    <span className="w-5 h-5 rounded-full bg-brand/15 text-brand grid place-items-center text-[10px] font-bold shrink-0">
+                      {(customerName || 'C').charAt(0).toUpperCase()}
+                    </span>
+                    <span className="text-[13px] font-semibold text-ink truncate">{customerName || 'Customer'}</span>
+                  </button>
+                  <button onClick={() => setCustomer(null)} className="w-11 h-11 grid place-items-center rounded-md text-ink-4 hover:text-danger hover:bg-surface shrink-0" aria-label="Remove customer">
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              ) : (
+                <button
+                  onClick={() => setCustomerPickerOpen(true)}
+                  className="flex-1 min-w-0 h-11 px-2.5 flex items-center justify-center gap-1.5 rounded-lg border border-dashed border-line-strong text-[13px] font-medium text-ink-3 hover:text-ink hover:border-ink-4 hover:bg-sunken"
+                >
+                  <UserPlus className="w-4 h-4 shrink-0" /> <span className="truncate">Customer</span>
+                </button>
+              )}
+
+              {orderType === 'DINE_IN' && (
+                waiterId ? (
+                  <div className="flex-1 min-w-0 h-11 pl-2 pr-1 flex items-center gap-2 rounded-lg bg-sunken border border-line">
+                    <button onClick={() => setWaiterPickerOpen(true)} className="flex items-center gap-2 min-w-0 flex-1 text-left">
+                      <span
+                        className="w-5 h-5 rounded-full grid place-items-center text-white text-[10px] font-bold shrink-0"
+                        style={{ backgroundColor: waiterColor || 'var(--pos-text-secondary)' }}
+                      >
+                        {(waiterName || 'W').charAt(0).toUpperCase()}
+                      </span>
+                      <span className="text-[13px] font-semibold text-ink truncate">{waiterName}</span>
+                    </button>
+                    <button onClick={() => setWaiter(null)} className="w-11 h-11 grid place-items-center rounded-md text-ink-4 hover:text-danger hover:bg-surface shrink-0" aria-label="Remove waiter">
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                ) : (
+                  <button
+                    onClick={() => setWaiterPickerOpen(true)}
+                    className="flex-1 min-w-0 h-11 px-2.5 flex items-center justify-center gap-1.5 rounded-lg border border-dashed border-line-strong text-[13px] font-medium text-ink-3 hover:text-ink hover:border-ink-4 hover:bg-sunken"
+                  >
+                    <ConciergeBell className="w-4 h-4 shrink-0" /> <span className="truncate">Waiter</span>
+                  </button>
+                )
+              )}
+            </div>
           </div>
 
-          {/* Order-context warning — blocks Kitchen/Charge until resolved */}
+          {/* What's blocking Kitchen/Charge, said once, in place. */}
           {!orderType && (
-            <div className="mx-6 mt-4 px-4 py-3 rounded-xl bg-amber-50 border border-amber-200 flex items-center gap-2.5 shrink-0">
-              <span className="material-symbols-outlined text-amber-600 text-[20px]">info</span>
-              <p className="text-[13px] font-semibold text-[#92400E]">Select Dine-in, Takeaway, or Delivery above to continue.</p>
+            <div className="mx-4 mt-3 px-3 py-2.5 rounded-lg bg-warn/10 border border-warn/30 flex items-center gap-2.5 shrink-0">
+              <Info className="text-warn w-4 h-4 shrink-0" />
+              <p className="text-[13px] font-medium text-ink-2">Choose dine-in, takeaway or delivery above.</p>
             </div>
           )}
           {needsTable && (
-            <div className="mx-6 mt-4 px-4 py-3 rounded-xl bg-amber-50 border border-amber-200 flex items-center justify-between gap-2.5 shrink-0">
-              <div className="flex items-center gap-2.5">
-                <span className="material-symbols-outlined text-amber-600 text-[20px]">table_restaurant</span>
-                <p className="text-[13px] font-semibold text-[#92400E]">This dine-in order needs a table.</p>
+            <div className="mx-4 mt-3 pl-3 pr-1.5 py-1.5 rounded-lg bg-warn/10 border border-warn/30 flex items-center justify-between gap-2.5 shrink-0">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <Armchair className="text-warn w-4 h-4 shrink-0" />
+                <p className="text-[13px] font-medium text-ink-2 truncate">Dine-in needs a table.</p>
               </div>
               <button
                 onClick={() => router.push('/pos/tables')}
-                className="shrink-0 px-3 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-[12px] font-bold transition-colors"
+                className="h-11 px-3 rounded-md bg-ink text-white text-[12.5px] font-semibold shrink-0 hover:bg-ink-2"
               >
-                Select Table
+                Pick table
               </button>
             </div>
           )}
 
-          {/* Cart Items */}
-          <div className="flex-1 overflow-y-auto no-scrollbar bg-white">
+          {/* Lines. min-h-0 lets this flex child shrink so it scrolls instead
+              of pushing the footer off the bottom (see the section note). */}
+          <div className="flex-1 min-h-0 overflow-y-auto no-scrollbar">
             {existingItems.length > 0 && (
-              <div className="border-b border-[#E2E8F0]">
-                <div className="bg-[#F1F5F9] px-6 py-2 border-b border-[#E2E8F0] flex justify-between items-center">
-                  <span className="text-[12px] font-bold text-[#64748B] uppercase tracking-wider">Already in Order</span>
-                  <span className="bg-[#E2E8F0] text-[#475569] text-[10px] font-bold px-2 py-0.5 rounded-full uppercase tracking-widest">Sent</span>
+              <div>
+                <div className="px-4 pt-3 pb-1.5 flex items-center justify-between">
+                  <span className="text-[12px] font-semibold text-ink-3">Sent to kitchen</span>
+                  <span className="text-[12px] text-ink-4 tabular-nums">
+                    {existingItems.reduce((n: number, c: any) => n + (c.quantity || 0), 0)}
+                  </span>
                 </div>
                 {existingItems.map((i: any, idx: number) => (
-                  <div key={idx} className="px-6 py-3 border-b border-[#F1F5F9] last:border-b-0 bg-[#F8FAFC]">
-                    <div className="flex justify-between items-start mb-1">
-                      <div>
-                        <h4 className="text-[14px] font-semibold text-[#64748B]">{i.quantity}x {i.itemName || i.item?.name}</h4>
-                        {i.variationName && <span className="text-[12px] text-[#94A3B8]">{i.variationName}</span>}
-                      </div>
-                      <div className="flex items-center gap-3">
-                        <span className="font-mono text-[14px] text-[#64748B]">{formatPKR(i.subtotal || (i.quantity * i.unitPrice))}</span>
-                        <button
-                          onClick={() => setVoidSheetState({ isOpen: true, item: i })}
-                          className="w-8 h-8 flex items-center justify-center rounded-full text-rose-500 hover:bg-rose-100 transition-colors"
-                        >
-                          <span className="material-symbols-outlined text-sm">delete</span>
-                        </button>
-                      </div>
+                  <div key={idx} className="px-4 py-2 flex items-center gap-3 border-b border-line last:border-b-0">
+                    <span className="w-6 text-right text-[13px] font-semibold text-ink-3 tabular-nums shrink-0">{i.quantity}</span>
+                    <div className="min-w-0 flex-1">
+                      <p className="text-[13.5px] text-ink-2 truncate">{i.itemName || i.item?.name}</p>
+                      {i.variationName && <p className="text-[12px] text-ink-4 truncate">{i.variationName}</p>}
                     </div>
+                    <span className="text-[13.5px] text-ink-3 tabular-nums shrink-0">{formatPKR(i.subtotal || (i.quantity * i.unitPrice))}</span>
+                    <button
+                      onClick={() => setVoidSheetState({ isOpen: true, item: i })}
+                      className="w-11 h-11 grid place-items-center rounded-md text-ink-4 hover:text-danger hover:bg-danger/10 shrink-0"
+                      aria-label={`Void ${i.itemName || 'item'}`}
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
                   </div>
                 ))}
               </div>
             )}
 
             {cart.length > 0 && existingItems.length > 0 && (
-              <div className="bg-[#F8FAFC] px-6 py-2 border-b border-[#E2E8F0]">
-                <span className="text-[12px] font-bold text-[#0F172A] uppercase tracking-wider">Adding Now</span>
+              <div className="px-4 pt-4 pb-1.5">
+                <span className="text-[12px] font-semibold text-ok">Adding now</span>
               </div>
             )}
 
             {cart.length === 0 && existingItems.length === 0 ? (
-              <div className="flex-1 flex flex-col items-center justify-center text-center p-6 text-[#94A3B8]">
-                <span className="material-symbols-outlined text-5xl mb-4 text-[#CBD5E1]">shopping_cart_checkout</span>
-                <p className="font-bold text-lg text-[#0F172A]">Your cart is empty</p>
-                <p className="text-sm mt-1 max-w-[240px] text-[#64748B]">Select items from the menu to start building the order for Table {selectedTableId}.</p>
+              <div className="h-full min-h-[180px] flex flex-col items-center justify-center text-center px-6">
+                <ServiceIllustration kind="order" className="w-32 h-[102px] mb-2" />
+                <p className="text-[14px] font-semibold text-ink">Nothing on this order yet</p>
+                <p className="text-[13px] mt-1 max-w-[240px] text-ink-3">
+                  {selectedTableLabel ? `Tap items on the menu to start ${selectedTableLabel}'s order.` : 'Tap items on the menu to add them.'}
+                </p>
               </div>
             ) : (
               cart.map((cartItem, idx) => (
@@ -1347,132 +1342,119 @@ function OrderEntryPageContent() {
             )}
           </div>
 
-          {/* Order Note */}
+          {/* Kitchen note */}
           {showKitchenNote && (
-            <div className="px-6 py-4 bg-[#F8FAFC] shrink-0 border-t border-[#E2E8F0] animate-in slide-in-from-bottom-2">
-              <div className="flex justify-between items-center mb-2">
-                <span className="text-sm font-bold text-[#0F172A]">Kitchen Note</span>
+            <div className="px-4 py-3 border-t border-line shrink-0">
+              <div className="flex justify-between items-center mb-1.5">
+                <span className="text-[12.5px] font-semibold text-ink-2">Kitchen note</span>
                 <button
                   onClick={() => { setShowKitchenNote(false); setOrderNote(''); }}
-                  className="text-[#64748B] hover:text-[#0F172A] transition-colors"
+                  className="w-11 h-11 grid place-items-center rounded-md text-ink-3 hover:bg-sunken hover:text-ink"
+                  aria-label="Remove note"
                 >
-                  <span className="material-symbols-outlined text-sm">close</span>
+                  <X className="w-3.5 h-3.5" />
                 </button>
               </div>
               <textarea
                 value={orderNote}
                 onChange={(e) => setOrderNote(e.target.value)}
-                placeholder="Add special instructions for the kitchen..."
-                className="w-full bg-white border border-[#CBD5E1] rounded-lg p-3 text-sm text-[#0F172A] placeholder:text-[#94A3B8] focus:outline-none focus:border-[var(--pos-primary,#F59E0B)] transition-colors resize-none h-16 shadow-sm"
+                placeholder="e.g. No onions, extra spicy"
+                className="w-full bg-surface border border-line-strong rounded-lg px-3 py-2 text-[14px] text-ink placeholder:text-ink-4 focus:outline-none focus:border-ink resize-none h-14"
               />
             </div>
           )}
 
-          {/* Cart Footer / Totals */}
-          <div className="bg-[#F8FAFC] border-t border-[#E2E8F0] p-6 space-y-4 shrink-0">
-            <div className="space-y-2 text-sm text-[#64748B] font-medium">
-              <div className="flex justify-between">
-                <span>Subtotal</span>
-                <span className="text-[#0F172A] font-semibold">{formatPKR(combinedSubtotal)}</span>
+          {/* Totals and actions */}
+          <div className="border-t border-line px-4 pt-3 pb-4 shrink-0 bg-surface">
+            <dl className="space-y-1 text-[13px]">
+              <div className="flex justify-between text-ink-3">
+                <dt>Subtotal</dt>
+                <dd className="tabular-nums text-ink-2">{formatPKR(combinedSubtotal)}</dd>
               </div>
               {combinedTaxAmount > 0 && (
-                <div className="flex justify-between">
-                  <span>{taxLabel}</span>
-                  <span className="text-[#0F172A] font-semibold">{formatPKR(combinedTaxAmount)}</span>
+                <div className="flex justify-between text-ink-3">
+                  <dt>{taxLabel}</dt>
+                  <dd className="tabular-nums text-ink-2">{formatPKR(combinedTaxAmount)}</dd>
                 </div>
               )}
               {discountAmount > 0 && (
-                <div className="flex justify-between text-emerald-600 font-semibold">
-                  <span>Discount</span>
-                  <span>- {formatPKR(discountAmount)}</span>
+                <div className="flex justify-between text-ok">
+                  <dt>Discount</dt>
+                  <dd className="tabular-nums">− {formatPKR(discountAmount)}</dd>
                 </div>
               )}
+              <div className="flex justify-between items-baseline pt-2 mt-1.5 border-t border-line">
+                <dt className="text-[15px] font-semibold text-ink">Total</dt>
+                <dd className="text-[22px] font-bold text-ink tabular-nums tracking-tight">{formatPKR(combinedTotal)}</dd>
+              </div>
+            </dl>
+
+            {/* Tools: Discount and Note apply to the order, so they work while
+                editing a sent order; Hold and Clear act on the cart, so they
+                follow it. */}
+            <div className="mt-3 grid grid-cols-4 gap-1.5">
+              {[
+                { label: 'Discount', Icon: Percent, onClick: () => setDiscountModalOpen(true), disabled: orderEmpty, active: discountAmount > 0 },
+                { label: 'Note', Icon: NotebookPen, onClick: () => setShowKitchenNote(!showKitchenNote), disabled: orderEmpty, active: showKitchenNote || !!orderNote },
+                { label: 'Hold', Icon: PauseCircle, onClick: holdOrder, disabled: cart.length === 0, active: false },
+                { label: 'Clear', Icon: Trash2, onClick: () => setConfirmClearOpen(true), disabled: cart.length === 0, active: false },
+              ].map(({ label, Icon, onClick, disabled, active }) => (
+                <button
+                  key={label}
+                  onClick={onClick}
+                  disabled={disabled}
+                  className={`h-11 rounded-lg border text-[12.5px] font-semibold flex items-center justify-center gap-1.5 transition-colors disabled:opacity-40 disabled:cursor-not-allowed ${
+                    active ? 'border-brand/40 bg-brand/10 text-brand-strong' : 'border-line text-ink-2 enabled:hover:bg-sunken enabled:hover:text-ink'
+                  }`}
+                >
+                  <Icon className="w-4 h-4" /> {label}
+                </button>
+              ))}
             </div>
 
-            <div className="flex justify-between items-end pt-2 border-t border-[#E2E8F0]">
-              <span className="text-[16px] font-bold uppercase tracking-wider text-[#0F172A]">Order Total</span>
-              <div className="text-right">
-                <p className="text-[#D97706] text-[36px] font-extrabold leading-none">{formatPKR(combinedTotal)}</p>
-              </div>
-            </div>
-
-            {/* Actions */}
-            <div className="space-y-2 pt-4">
-              <div className="grid grid-cols-4 gap-2">
-                <button className="h-11 border border-[#CBD5E1] bg-white text-[#0F172A] rounded-lg text-[12px] font-bold flex items-center justify-center gap-1 hover:bg-[#F1F5F9] transition-colors shadow-sm" onClick={() => setDiscountModalOpen(true)}>
-                  <span className="material-symbols-outlined text-sm">percent</span> Discount
-                </button>
-                <button className={`h-11 border rounded-lg text-[12px] font-bold flex items-center justify-center gap-1 transition-colors shadow-sm ${showKitchenNote || orderNote ? 'border-[var(--pos-primary,#F59E0B)] bg-amber-50 text-[#D97706]' : 'border-[#CBD5E1] bg-white text-[#0F172A] hover:bg-[#F1F5F9]'}`} onClick={() => setShowKitchenNote(!showKitchenNote)}>
-                  <span className="material-symbols-outlined text-sm">edit_note</span> Note
-                </button>
-                <button className="h-11 border border-[#CBD5E1] bg-white text-[#0F172A] rounded-lg text-[12px] font-bold flex items-center justify-center gap-1 hover:bg-[#F1F5F9] transition-colors shadow-sm" onClick={() => {
-                  if (cart.length === 0) return;
-                  setConfirmClearOpen(true);
-                }}>
-                  <span className="material-symbols-outlined text-sm">delete</span> Clear
-                </button>
-                <button className="h-11 border border-[#CBD5E1] bg-white text-[#0F172A] rounded-lg text-[12px] font-bold flex items-center justify-center gap-1 hover:bg-[#F1F5F9] transition-colors shadow-sm" onClick={holdOrder}>
-                  <span className="material-symbols-outlined text-sm">pause_circle</span> Hold
-                </button>
-              </div>
-
-              <div className="flex gap-2 h-14 mt-2">
-                <button
-                  onClick={sendToKitchen}
-                  title={needsTable ? 'Select a table first' : !orderType ? 'Select an order type first' : undefined}
-                  disabled={cart.length === 0 || kitchenLoading || orderStatus === 'COMPLETED' || !canSubmitOrder}
-                  className={`flex-1 h-[52px] rounded-xl font-bold text-[14px] flex items-center justify-center gap-2 transition-all shadow-sm ${cart.length === 0 || kitchenLoading || orderStatus === 'COMPLETED' || !canSubmitOrder
-                      ? 'bg-[#E2E8F0] text-[#94A3B8] cursor-not-allowed'
-                      : paymentOrderId
-                        ? 'bg-[#F1F5F9] border border-[#CBD5E1] text-[#0F172A] cursor-pointer hover:bg-[#E2E8F0]'
-                        : 'bg-[#F1F5F9] border border-[#CBD5E1] text-[#0F172A] cursor-pointer hover:bg-[#E2E8F0]'
-                    }`}
-                >
-                  {kitchenLoading ? (
-                    <><span className="material-symbols-outlined animate-spin text-lg">progress_activity</span> SENDING...</>
-                  ) : (
-                    <><span className="material-symbols-outlined text-lg">print</span> {paymentOrderId ? 'RE-SEND' : 'KITCHEN'}</>
-                  )}
-                </button>
-                <button
-                  onClick={handleCharge}
-                  title={needsTable ? 'Select a table first' : !orderType ? 'Select an order type first' : undefined}
-                  disabled={cart.length === 0 || chargeLoading || !canSubmitOrder}
-                  style={{
-                    flex: 1,
-                    height: '52px',
-                    borderRadius: '12px',
-                    border: 'none',
-                    cursor: (cart.length > 0 && !chargeLoading && canSubmitOrder) ? 'pointer' : 'not-allowed',
-                    backgroundColor: (cart.length > 0 && !chargeLoading && canSubmitOrder) ? 'var(--pos-primary, #F59E0B)' : '#E2E8F0',
-                    color: (cart.length > 0 && !chargeLoading && canSubmitOrder) ? 'white' : '#94A3B8',
-                    fontSize: '14px',
-                    fontWeight: 700,
-                    opacity: (cart.length > 0 && !chargeLoading && canSubmitOrder) ? 1 : 0.5,
-                    boxShadow: (cart.length > 0 && !chargeLoading && canSubmitOrder) ? '0 4px 14px rgba(245,158,11,0.35)' : 'none',
-                    transition: 'all 0.15s ease',
-                    display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '8px',
-                  }}
-                >
-                  {chargeLoading
-                    ? <><span className="material-symbols-outlined animate-spin text-lg">progress_activity</span> CREATING...</>
-                    : <><span className="material-symbols-outlined text-lg">payments</span> CHARGE</>
-                  }
-                </button>
-              </div>
+            <div className="mt-2 flex gap-2">
+              {(() => {
+                const kitchenOff = cart.length === 0 || kitchenLoading || orderStatus === 'COMPLETED' || !canSubmitOrder;
+                const chargeOff = (cart.length === 0 && existingItems.length === 0) || orderStatus === 'COMPLETED' || chargeLoading || !canSubmitOrder;
+                const why = needsTable ? 'Pick a table first' : !orderType ? 'Choose an order type first' : undefined;
+                return (
+                  <>
+                    <button
+                      onClick={sendToKitchen}
+                      title={why}
+                      disabled={kitchenOff}
+                      className="flex-1 h-12 rounded-xl bg-ink text-white text-[14px] font-semibold flex items-center justify-center gap-2 transition-colors enabled:hover:bg-ink-2 disabled:bg-sunken disabled:text-ink-4 disabled:cursor-not-allowed"
+                    >
+                      {kitchenLoading
+                        ? <><Loader2 className="animate-spin w-4 h-4" /> Sending…</>
+                        : <><UtensilsCrossed className="w-[18px] h-[18px]" /> {paymentOrderId ? 'Send again' : 'Send to kitchen'}</>}
+                    </button>
+                    <button
+                      onClick={handleCharge}
+                      title={why}
+                      disabled={chargeOff}
+                      className="flex-1 h-12 rounded-xl bg-brand text-on-brand text-[14px] font-semibold flex items-center justify-center gap-2 transition-colors enabled:hover:bg-brand-strong disabled:bg-sunken disabled:text-ink-4 disabled:cursor-not-allowed"
+                    >
+                      {chargeLoading
+                        ? <><Loader2 className="animate-spin w-4 h-4" /> Opening…</>
+                        : <>Charge <span className="tabular-nums">{formatPKR(combinedTotal)}</span></>}
+                    </button>
+                  </>
+                );
+              })()}
             </div>
           </div>
-        </section>
+        </OrderPanel>
       </main>
 
       {/* Modals */}
       {selectedItem && <VariationPicker item={selectedItem} onClose={() => setSelectedItem(null)} />}
       {discountModalOpen && <DiscountModal onClose={() => setDiscountModalOpen(false)} />}
 
-      {isPaymentOpen && paymentOrderId && (
+      {isPaymentOpen && checkout && (
         <PaymentModal
-          orderId={paymentOrderId}
-          orderNumber={paymentOrderNumber || undefined}
+          orderId={checkout.orderId}
+          orderNumber={checkout.orderNumber}
           orderTotal={searchParams.get('totalAmount') ? Number(searchParams.get('totalAmount')) : combinedTotal}
           // PaymentModal computes its own totals from `items` (falling back
           // to the cart store's `cart` when omitted) — for a "Collect
@@ -1480,11 +1462,12 @@ function OrderEntryPageContent() {
           // empty (everything's in `existingItems`), which used to render
           // Subtotal/GST/Total Due as a flat PKR 0.00 regardless of the
           // real order total.
-          items={[...existingItems, ...cart]}
-          orderItems={[...existingItems.map(c => `${c.quantity}x ${c.itemName || c.item?.name}`), ...cart.map(c => `${c.quantity}x ${c.name}`)].join(' · ')}
+          items={checkout.items}
+          orderItems={checkout.summary}
           tableLabel={searchParams.get('tableLabel') ?? undefined}
           tableId={searchParams.get('tableId') ?? undefined}
           customerId={existingOrderData?.customerId || useCartStore.getState().customerId || undefined}
+          sentToKitchen={orderStatus !== 'PENDING'}
           isOpen={isPaymentOpen}
           onClose={() => setIsPaymentOpen(false)}
           onSuccess={() => {
@@ -1498,6 +1481,9 @@ function OrderEntryPageContent() {
             clearCart();
             setDiscount(null);
             setPaymentOrderId(null);
+            // Belt and braces alongside the draft effect above: a paid order
+            // must never be restorable.
+            clearCartDraft().catch(console.error);
             router.push('/pos/home');
           }}
         />
@@ -1518,11 +1504,24 @@ function OrderEntryPageContent() {
         onClose={() => setCustomerPickerOpen(false)}
         onSelect={(c: PickedCustomer) => setCustomer({ id: c.id, name: c.name })}
       />
+
+      {/* Pick mode — nothing is sent. The choice rides on the cart and is
+          applied by sendToKitchen()/handleCharge() once the order exists. */}
+      <AssignWaiterSheet
+        isOpen={waiterPickerOpen}
+        onClose={() => setWaiterPickerOpen(false)}
+        branchId={session.branchId || ''}
+        currentWaiterId={waiterId}
+        tableLabel={selectedTableLabel || undefined}
+        onPick={(w) => setWaiter(w)}
+      />
     </div>
   );
 }
 
 import { Suspense } from 'react';
+import { API_URL } from '@/lib/api';
+import { Armchair, Banknote, GalleryVerticalEnd, Info, LayoutGrid, Loader2, Minus, NotebookPen, Pause, PauseCircle, Percent, Plus, Printer, Rows3, Search, ShoppingCart, Trash2, UserPlus, UtensilsCrossed, X, ConciergeBell } from 'lucide-react';
 
 export default function OrderEntryPage() {
   const [isMounted, setIsMounted] = useState(false);
@@ -1530,14 +1529,14 @@ export default function OrderEntryPage() {
 
   if (!isMounted) return (
     <div className="flex-1 flex items-center justify-center bg-[var(--pos-bg-base)] text-white h-full">
-      <span className="material-symbols-outlined animate-spin text-4xl text-[var(--pos-primary)]">progress_activity</span>
+      <Loader2 className="animate-spin text-brand w-[36px] h-[36px]" />
     </div>
   );
 
   return (
     <Suspense fallback={
       <div className="flex-1 flex items-center justify-center bg-[var(--pos-bg-base)] text-white h-full">
-        <span className="material-symbols-outlined animate-spin text-4xl text-[var(--pos-primary)]">progress_activity</span>
+        <Loader2 className="animate-spin text-brand w-[36px] h-[36px]" />
       </div>
     }>
       <OrderEntryPageContent />

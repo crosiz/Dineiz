@@ -1,12 +1,13 @@
 'use client';
 
+import { Modal } from '@/components/ui/Modal';
 import { useState } from 'react';
 import { AlertTriangle, X } from 'lucide-react';
 import { toast } from 'sonner';
 import { useCartStore } from '@/lib/store';
 import { ManagerOverrideModal } from './ManagerOverrideModal';
+import { API_URL } from '@/lib/api';
 
-const API_URL = process.env.NEXT_PUBLIC_API_URL ?? 'http://localhost:3001';
 
 export interface StockAlertPayload {
   ingredientId: string;
@@ -86,26 +87,21 @@ export function QuickStockAlertModal({ alert, onDismiss }: QuickStockAlertModalP
   return (
     <>
       {!showPinModal && (
-        <div className="fixed inset-0 z-[120] flex items-end sm:items-center justify-center p-4">
-          <div className="absolute inset-0 bg-black/50 backdrop-blur-sm" onClick={onDismiss} />
-          <div
-            className="relative z-10 w-full max-w-[420px] bg-white rounded-[24px] shadow-[0_30px_80px_rgba(0,0,0,0.35)] overflow-hidden"
-            style={{ animation: 'slide-up 0.25s cubic-bezier(0.16, 1, 0.3, 1)' }}
-          >
-            <div className="p-6 pb-4">
+<Modal isOpen onClose={onDismiss} label="Stock unavailable" sheetOnMobile className="max-w-[420px] overflow-y-auto">
+            <div className="p-5 pb-4">
               <div className="flex items-start gap-3">
                 <div className="w-11 h-11 rounded-full bg-rose-50 border border-rose-100 flex items-center justify-center shrink-0">
                   <AlertTriangle size={22} className="text-rose-600" />
                 </div>
                 <div className="flex-1 min-w-0">
-                  <h2 className="text-[16px] font-bold text-[#0F172A] leading-snug">
+                  <h2 className="text-[16px] font-bold text-ink leading-snug">
                     {itemsLabel} cannot be made
                   </h2>
-                  <p className="text-[13px] text-[#64748B] mt-1 leading-relaxed">
+                  <p className="text-[13px] text-ink-3 mt-1 leading-relaxed">
                     <span className="font-semibold text-rose-600">{alert.name}</span> is out of stock.
                   </p>
                 </div>
-                <button onClick={onDismiss} className="text-[#94A3B8] hover:text-[#0F172A] shrink-0" title="Dismiss">
+                <button onClick={onDismiss} className="w-11 h-11 grid place-items-center text-ink-4 hover:text-ink shrink-0" aria-label="Dismiss stock alert">
                   <X size={18} />
                 </button>
               </div>
@@ -114,31 +110,24 @@ export function QuickStockAlertModal({ alert, onDismiss }: QuickStockAlertModalP
               <button
                 onClick={handleMarkUnavailable}
                 disabled={isMarking}
-                className="w-full h-[48px] rounded-xl bg-[#0F172A] text-white font-bold text-[14px] hover:bg-[#1E293B] disabled:opacity-60 active:scale-[0.98] transition-all"
+                className="w-full h-[48px] rounded-xl bg-ink text-white font-bold text-[14px] hover:bg-ink disabled:opacity-60 active:scale-[0.98] transition-all"
               >
                 {isMarking ? 'Updating…' : 'Mark Item(s) Unavailable'}
               </button>
               <button
                 onClick={() => setShowPinModal(true)}
-                className="w-full h-[48px] rounded-xl bg-white border border-[#E2E8F0] text-[#475569] font-bold text-[14px] hover:bg-[#F8FAFC] active:scale-[0.98] transition-all"
+                className="w-full h-[48px] rounded-xl bg-white border border-line text-ink-2 font-bold text-[14px] hover:bg-canvas active:scale-[0.98] transition-all"
               >
                 Add Anyway (Manager Override)
               </button>
               <button
                 onClick={onDismiss}
-                className="w-full h-[42px] rounded-xl text-[#94A3B8] font-semibold text-[13px] hover:text-[#64748B] transition-colors"
+                className="w-full h-11 rounded-xl text-ink-4 font-semibold text-[13px] hover:text-ink-3 transition-colors"
               >
                 Cancel
               </button>
             </div>
-          </div>
-          <style dangerouslySetInnerHTML={{ __html: `
-            @keyframes slide-up {
-              from { opacity: 0; transform: translateY(24px) scale(0.98); }
-              to { opacity: 1; transform: translateY(0) scale(1); }
-            }
-          `}} />
-        </div>
+        </Modal>
       )}
 
       {showPinModal && (
@@ -146,11 +135,11 @@ export function QuickStockAlertModal({ alert, onDismiss }: QuickStockAlertModalP
           isOpen={true}
           onClose={() => setShowPinModal(false)}
           onConfirm={handleOverrideConfirm}
-          title="Manager Override"
-          description={`Enter your manager PIN and a reason to add ${itemsLabel} even though ${alert.name} is out of stock.`}
-          reasonLabel="Reason for Override"
+          title="Add despite low stock"
+          description={`${alert.name} is out of stock. A manager can still add ${itemsLabel}.`}
+          reasonLabel="Reason"
           reasonPlaceholder="e.g. Substituting with backup ingredient"
-          confirmLabel="Authorize Override"
+          confirmLabel="Add anyway"
         />
       )}
     </>

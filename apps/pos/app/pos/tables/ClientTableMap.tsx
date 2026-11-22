@@ -3,7 +3,8 @@
 import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import { useRouter } from 'next/navigation';
 import { AssignWaiterSheet } from './AssignWaiterSheet';
-import { PremiumTable } from '@/components/PremiumTable';
+import { PremiumTable, getTableDimensions, CHAIR_PAD } from '@/components/PremiumTable';
+import { TABLE_TONE } from '@/lib/table-tone';
 import PaymentModal from '@/components/PaymentModal';
 import { AdminPinModal } from '@/components/AdminPinModal';
 import { useSocket } from '@/contexts/SocketContext';
@@ -15,6 +16,8 @@ import { useTopBar } from '@/hooks/useTopBar';
 import { useViews, seedTablesFromServer, type TableView } from '@/lib/core/views';
 import { setTableStatus, markTableCleaned } from '@/lib/core/commands';
 import { isViewMode } from '@/lib/view-mode';
+import { formatPKR } from '@/lib/utils';
+import { ServiceIllustration } from '@/components/ServiceIllustration';
 import {
   ZoomIn,
   ZoomOut,
@@ -29,11 +32,24 @@ import {
   Loader2,
   Sparkles,
   Layers,
+  Map as MapIcon,
+  Rows3,
+  Search,
   User,
   UserPlus,
 } from 'lucide-react';
+import { API_URL } from '@/lib/api';
+import { Modal } from '@/components/ui/Modal';
+import { useScreenSize } from '@/lib/use-screen-size';
+import { TableListView } from './TableListView';
 
-const API_URL = process.env.NEXT_PUBLIC_API_URL ?? 'http://localhost:3001';
+const MIN_ZOOM = 0.3;
+// Below this a table stops being readable or reliably tappable on a phone — see
+// computeFit. 0.8 keeps an 88px table at ~70px with a ~13px label.
+const MIN_FIT_ZOOM_NARROW = 0.8;
+const MAX_ZOOM = 2.5;
+const clamp = (n: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, n));
+
 
 interface TableData {
   id: string;
@@ -125,14 +141,71 @@ export default function ClientTableMap() {
     const extracted = Array.from(new Set(tables.map((t) => t.floor || 1))).sort((a, b) => a - b);
     return extracted.length > 0 ? extracted : [1];
   }, [tables]);
-  const [activeFloor, setActiveFloor] = useState<number>(1);
+  // Defaults to the FIRST floor that exists, not a hardcoded 1 — a branch whose
+  // floors are numbered 2 and 3 opened onto an empty canvas.
+  const [activeFloor, setActiveFloor] = useState<number>(floors[0] ?? 1);
+  useEffect(() => {
+    if (!floors.includes(activeFloor)) setActiveFloor(floors[0] ?? 1);
+  }, [floors, activeFloor]);
 
-  // Canvas Zoom & Pan State
-  const [zoomLevel, setZoomLevel] = useState<number>(1.0);
-  const [panX, setPanX] = useState<number>(0);
-  const [panY, setPanY] = useState<number>(0);
+  const { isMobile: isNarrow } = useScreenSize();
+
+  // Cards default on phones; the spatial plan defaults on wider terminals.
+  // Remember each terminal class's own preference — a phone tucked in an
+  // apron and a tablet mounted at a host stand aren't the same device — so
+  // separate keys, not one, but BOTH need one: only the phone key used to be
+  // read/written here, so picking Cards on a tablet or desktop never
+  // survived a screen change, since wideView re-inits to its hardcoded
+  // default on every mount with nothing to restore it from.
+  const [narrowView, setNarrowView] = useState<'plan' | 'list'>('list');
+  const [wideView, setWideView] = useState<'plan' | 'list'>('plan');
+  const [tableSearch, setTableSearch] = useState('');
+  const [statusFilter, setStatusFilter] = useState('ALL');
+  const showList = isNarrow ? narrowView === 'list' : wideView === 'list';
+  useEffect(() => {
+    const savedNarrow = localStorage.getItem('pos_tables_view');
+    if (savedNarrow === 'list' || savedNarrow === 'plan') setNarrowView(savedNarrow);
+    const savedWide = localStorage.getItem('pos_tables_view_wide');
+    if (savedWide === 'list' || savedWide === 'plan') setWideView(savedWide);
+  }, []);
+
+  // ── Canvas zoom & pan ───────────────────────────────────────────────────
+  //
+  // `view` maps floor-plan coordinates to screen pixels as `screen = p·zoom + pan`,
+  // and the transform below is written `translate(...) scale(...)` to match —
+  // CSS applies a transform list right-to-left, so scale runs first and the
+  // translate is in *screen* pixels, which is what every consumer here assumes.
+  //
+  // It used to be `scale(z) translate(panX, panY)`: translate ran FIRST, so the
+  // on-screen offset was actually pan×zoom, while the fit code computed pan in
+  // screen pixels and getPopupPosition read it back as p·zoom + pan. Three
+  // mutually inconsistent coordinate systems. At any zoom ≠ 1 the floor landed
+  // in the wrong place — on a phone (54% zoom) half the tables sat off the right
+  // edge with empty space above and below — and popups detached from their tables.
+  const [view, setView] = useState<{ zoom: number; x: number; y: number }>({ zoom: 1, x: 0, y: 0 });
   const [isPanning, setIsPanning] = useState<boolean>(false);
-  const startPanRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
+  const canvasContainerRef = useRef<HTMLDivElement>(null);
+  // Live gesture state lives in a ref, not React state: a pointermove fires at
+  // display rate, and setState per move re-rendered every table on the floor on
+  // every frame of a drag.
+  const gestureRef = useRef<{
+    pointers: Map<number, { x: number; y: number }>;
+    start: { x: number; y: number; view: { zoom: number; x: number; y: number }; dist: number } | null;
+  }>({ pointers: new Map(), start: null });
+  const rafRef = useRef<number | null>(null);
+  const pendingViewRef = useRef<{ zoom: number; x: number; y: number } | null>(null);
+
+  /** Coalesce gesture updates to one commit per animation frame. */
+  const scheduleView = useCallback((next: { zoom: number; x: number; y: number }) => {
+    pendingViewRef.current = next;
+    if (rafRef.current !== null) return;
+    rafRef.current = requestAnimationFrame(() => {
+      rafRef.current = null;
+      if (pendingViewRef.current) setView(pendingViewRef.current);
+    });
+  }, []);
+
+  useEffect(() => () => { if (rafRef.current !== null) cancelAnimationFrame(rafRef.current); }, []);
 
   // Selected Table & Popups
   const [selectedTable, setSelectedTable] = useState<TableData | null>(null);
@@ -143,43 +216,12 @@ export default function ClientTableMap() {
   const [isPaymentOpen, setIsPaymentOpen] = useState<boolean>(false);
   const [isAssignWaiterOpen, setIsAssignWaiterOpen] = useState<boolean>(false);
 
-  // Touch gesture tracking
-  const initialTouchDistanceRef = useRef<number | null>(null);
-  const initialZoomRef = useRef<number>(1.0);
 
-  // Status Legend Component for POSTopBar
-  const legendElement = useMemo(
-    () => (
-      <div className="flex items-center gap-3.5 text-xs font-semibold text-slate-600 bg-slate-100/80 px-3 py-1.5 rounded-full border border-slate-200">
-        <div className="flex items-center gap-1.5">
-          <span className="w-2.5 h-2.5 rounded-full bg-emerald-500 shadow-xs" />
-          <span>Free</span>
-        </div>
-        <div className="flex items-center gap-1.5">
-          <span className="w-2.5 h-2.5 rounded-full bg-rose-500 shadow-xs animate-pulse" />
-          <span>Occupied</span>
-        </div>
-        <div className="flex items-center gap-1.5">
-          <span className="w-2.5 h-2.5 rounded-full bg-blue-500 shadow-xs" />
-          <span>Billed</span>
-        </div>
-        <div className="flex items-center gap-1.5">
-          <span className="w-2.5 h-2.5 rounded-full bg-purple-500 shadow-xs" />
-          <span>Reserved</span>
-        </div>
-        <div className="flex items-center gap-1.5">
-          <span className="w-2.5 h-2.5 rounded-full bg-amber-500 shadow-xs" />
-          <span>Dirty</span>
-        </div>
-      </div>
-    ),
-    []
-  );
-
-  // Configure TopBar explicitly without duplicate titles or clutter
+  const tableList = Object.values(viewTables ?? {}) as any[];
+  const busyTables = tableList.filter((t) => t.status === 'OCCUPIED' || t.status === 'BILL_REQUESTED').length;
   useTopBar({
-    pageTitle: 'Floor Plan',
-    rightActions: legendElement,
+    pageTitle: 'Tables',
+    breadcrumb: tableList.length ? `${busyTables} of ${tableList.length} busy` : undefined,
     showBackButton: false,
   });
 
@@ -226,6 +268,7 @@ export default function ClientTableMap() {
     if (voPopup && voPopup.total > 0) {
       setPopupOrder(voPopup);
       setPopupLoading(false);
+      return; // This terminal's local order includes unsynced changes.
     } else if (cached?.data?.[0]) {
       setPopupOrder(cached.data[0]);
       setPopupLoading(false);
@@ -242,7 +285,7 @@ export default function ClientTableMap() {
 
     try {
       const token = getToken();
-      const res = await fetch(`${API_URL}/api/orders?tableId=${tableId}&status=PENDING,IN_KITCHEN,READY,COMPLETED&limit=1`, {
+      const res = await fetch(`${API_URL}/api/orders?tableId=${tableId}&status=PENDING,IN_KITCHEN,READY&limit=1`, {
         signal: controller.signal,
         headers: { Authorization: `Bearer ${token}` },
       });
@@ -382,139 +425,676 @@ export default function ClientTableMap() {
     }
   };
 
-  // Canvas Pan & Zoom controls
-  const handleZoomIn = () => setZoomLevel((z) => Math.min(2.0, z + 0.15));
-  const handleZoomOut = () => setZoomLevel((z) => Math.max(0.5, z - 0.15));
-  const handleResetZoom = () => {
-    setZoomLevel(1.0);
-    setPanX(0);
-    setPanY(0);
-  };
+  // ── Zoom controls ───────────────────────────────────────────────────────
+  // Zooming keeps the CENTRE of the viewport fixed. Scaling around the origin
+  // (what `setZoomLevel(z => z + 0.15)` alone did) slides the floor out from
+  // under whatever the user was looking at, which reads as the map jumping.
+  const zoomAround = useCallback((factor: number, anchor?: { x: number; y: number }) => {
+    const el = canvasContainerRef.current;
+    setView((v) => {
+      const zoom = clamp(v.zoom * factor, MIN_ZOOM, MAX_ZOOM);
+      if (zoom === v.zoom) return v;
+      const rect = el?.getBoundingClientRect();
+      const ax = anchor?.x ?? (rect ? rect.width / 2 : 0);
+      const ay = anchor?.y ?? (rect ? rect.height / 2 : 0);
+      // Keep the floor-plan point currently under the anchor under it still.
+      const ratio = zoom / v.zoom;
+      return { zoom, x: ax - (ax - v.x) * ratio, y: ay - (ay - v.y) * ratio };
+    });
+  }, []);
 
-  // Mouse pan event handlers
-  const handleMouseDown = (e: React.MouseEvent) => {
-    if (e.target === e.currentTarget) {
+  const handleZoomIn = () => zoomAround(1.2);
+  const handleZoomOut = () => zoomAround(1 / 1.2);
+
+  // ── Gestures ────────────────────────────────────────────────────────────
+  //
+  // One pointer-event path for mouse, pen and touch instead of a mouse set and
+  // a touch set that drifted apart. The old mouse handler only started a pan
+  // when `e.target === e.currentTarget`, but the 1200×700 transform wrapper
+  // covers the whole container — so dragging anywhere over the floor did
+  // nothing, and only the thin strip outside the wrapper panned. And there was
+  // no `touch-action`, so on a phone the browser's own scroll/zoom fought every
+  // gesture the handlers were trying to interpret.
+  const handlePointerDown = (e: React.PointerEvent) => {
+    // Let a tap on a table be a tap on a table.
+    if ((e.target as HTMLElement).closest('[data-testid="table-node"]')) return;
+
+    const g = gestureRef.current;
+    (e.currentTarget as HTMLElement).setPointerCapture?.(e.pointerId);
+    g.pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+
+    if (g.pointers.size === 1) {
       setIsPanning(true);
-      startPanRef.current = { x: e.clientX - panX, y: e.clientY - panY };
+      g.start = { x: e.clientX, y: e.clientY, view, dist: 0 };
+    } else if (g.pointers.size === 2) {
+      const [a, b] = Array.from(g.pointers.values());
+      g.start = {
+        x: (a.x + b.x) / 2,
+        y: (a.y + b.y) / 2,
+        view,
+        dist: Math.max(1, Math.hypot(a.x - b.x, a.y - b.y)),
+      };
     }
   };
 
-  const handleMouseMove = (e: React.MouseEvent) => {
-    if (!isPanning) return;
-    setPanX(e.clientX - startPanRef.current.x);
-    setPanY(e.clientY - startPanRef.current.y);
+  const handlePointerMove = (e: React.PointerEvent) => {
+    const g = gestureRef.current;
+    if (!g.pointers.has(e.pointerId) || !g.start) return;
+    g.pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+
+    if (g.pointers.size === 1) {
+      scheduleView({
+        zoom: g.start.view.zoom,
+        x: g.start.view.x + (e.clientX - g.start.x),
+        y: g.start.view.y + (e.clientY - g.start.y),
+      });
+      return;
+    }
+
+    // Two fingers: pinch to zoom about the midpoint, and pan with it.
+    const [a, b] = Array.from(g.pointers.values());
+    const dist = Math.max(1, Math.hypot(a.x - b.x, a.y - b.y));
+    const mid = { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
+    const rect = canvasContainerRef.current?.getBoundingClientRect();
+    const ax = mid.x - (rect?.left ?? 0);
+    const ay = mid.y - (rect?.top ?? 0);
+    const zoom = clamp(g.start.view.zoom * (dist / g.start.dist), MIN_ZOOM, MAX_ZOOM);
+    const ratio = zoom / g.start.view.zoom;
+    const startAx = g.start.x - (rect?.left ?? 0);
+    const startAy = g.start.y - (rect?.top ?? 0);
+    scheduleView({
+      zoom,
+      x: ax - (startAx - g.start.view.x) * ratio,
+      y: ay - (startAy - g.start.view.y) * ratio,
+    });
   };
 
-  const handleMouseUp = () => setIsPanning(false);
-
-  // Touch gesture handlers for mobile / tablet
-  const handleTouchStart = (e: React.TouchEvent) => {
-    if (e.touches.length === 1) {
-      setIsPanning(true);
-      startPanRef.current = { x: e.touches[0].clientX - panX, y: e.touches[0].clientY - panY };
-    } else if (e.touches.length === 2) {
-      const dist = Math.hypot(
-        e.touches[0].clientX - e.touches[1].clientX,
-        e.touches[0].clientY - e.touches[1].clientY
-      );
-      initialTouchDistanceRef.current = dist;
-      initialZoomRef.current = zoomLevel;
+  const endPointer = (e: React.PointerEvent) => {
+    const g = gestureRef.current;
+    g.pointers.delete(e.pointerId);
+    if (g.pointers.size === 0) {
+      g.start = null;
+      setIsPanning(false);
+      settleView();
+    } else {
+      // Lifting one of two fingers: re-anchor so the remaining one doesn't jump.
+      const [a] = Array.from(g.pointers.values());
+      g.start = { x: a.x, y: a.y, view, dist: 0 };
     }
   };
 
-  const handleTouchMove = (e: React.TouchEvent) => {
-    if (e.touches.length === 1 && isPanning) {
-      setPanX(e.touches[0].clientX - startPanRef.current.x);
-      setPanY(e.touches[0].clientY - startPanRef.current.y);
-    } else if (e.touches.length === 2 && initialTouchDistanceRef.current) {
-      const dist = Math.hypot(
-        e.touches[0].clientX - e.touches[1].clientX,
-        e.touches[0].clientY - e.touches[1].clientY
-      );
-      const scale = dist / initialTouchDistanceRef.current;
-      setZoomLevel(Math.min(2.0, Math.max(0.5, initialZoomRef.current * scale)));
+  // Trackpad / wheel zoom, anchored under the cursor.
+  const handleWheel = (e: React.WheelEvent) => {
+    if (!e.ctrlKey && Math.abs(e.deltaY) < 2) return;
+    const rect = canvasContainerRef.current?.getBoundingClientRect();
+    zoomAround(e.deltaY > 0 ? 1 / 1.08 : 1.08, {
+      x: e.clientX - (rect?.left ?? 0),
+      y: e.clientY - (rect?.top ?? 0),
+    });
+  };
+
+  const floorTables = useMemo(
+    () => tables.filter((t) => (t.floor || 1) === activeFloor),
+    [tables, activeFloor],
+  );
+
+  // Live order total per table, for the phone list (the canvas shows this on
+  // the table itself). Straight from the view store — no fetch.
+  const viewOrders = useViews((s) => s.orders);
+  const amountByTable = useMemo(() => {
+    const m: Record<string, number> = {};
+    for (const o of Object.values(viewOrders)) {
+      if (!o.tableId) continue;
+      if (!['PENDING', 'IN_KITCHEN', 'READY', 'SERVED'].includes(o.status)) continue;
+      m[o.tableId] = Number(o.netAmount ?? o.subtotal ?? 0);
     }
-  };
+    return m;
+  }, [viewOrders]);
 
-  const handleTouchEnd = () => {
-    setIsPanning(false);
-    initialTouchDistanceRef.current = null;
-  };
+  const listRows = useMemo(
+    () => floorTables.map((t) => ({
+      id: t.id,
+      label: t.label,
+      capacity: t.capacity,
+      status: t.status,
+      occupiedSince: t.occupiedSince,
+      assignedWaiterName: t.assignedWaiterName,
+      amount: amountByTable[t.id] ?? null,
+    })),
+    [floorTables, amountByTable],
+  );
 
-  const floorTables = tables.filter((t) => (t.floor || 1) === activeFloor);
+  /** Exact extent of a floor in floor-plan coordinates, chairs included. */
+  const floorBounds = useMemo(() => {
+    if (floorTables.length === 0) return null;
+    let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+    for (const t of floorTables) {
+      const { width, height } = getTableDimensions(t.shape, t.capacity);
+      minX = Math.min(minX, t.x - CHAIR_PAD);
+      minY = Math.min(minY, t.y - CHAIR_PAD);
+      maxX = Math.max(maxX, t.x + width + CHAIR_PAD);
+      maxY = Math.max(maxY, t.y + height + CHAIR_PAD);
+    }
+    return { minX, minY, maxX, maxY, width: Math.max(1, maxX - minX), height: Math.max(1, maxY - minY) };
+  }, [floorTables]);
 
-  // Position popup card relative to table center
-  const getPopupPosition = (table: TableData) => {
-    const posX = table.x * zoomLevel + panX;
-    const posY = table.y * zoomLevel + panY;
+  /**
+   * Keep at least a corner of the floor on screen.
+   *
+   * Without this a cashier can flick the plan into the void and be left staring
+   * at an empty dot grid with no way back except the reset button — which they
+   * have no reason to associate with "my tables vanished".
+   */
+  const settleView = useCallback(() => {
+    const el = canvasContainerRef.current;
+    if (!el || !floorBounds) return;
+    const r = el.getBoundingClientRect();
+    setView((v) => {
+      const KEEP = 80; // px of content that must stay visible on each axis
+      const left = floorBounds.minX * v.zoom + v.x;
+      const top = floorBounds.minY * v.zoom + v.y;
+      const w = floorBounds.width * v.zoom;
+      const h = floorBounds.height * v.zoom;
+      const x = v.x + clamp(0, KEEP - (left + w), r.width - KEEP - left);
+      const y = v.y + clamp(0, KEEP - (top + h), r.height - KEEP - top);
+      return x === v.x && y === v.y ? v : { ...v, x, y };
+    });
+  }, [floorBounds]);
 
-    const popupLeft = Math.min(Math.max(16, posX + 110), window.innerWidth - 340);
-    const popupTop = Math.min(Math.max(16, posY - 20), window.innerHeight - 380);
 
-    return { left: `${popupLeft}px`, top: `${popupTop}px` };
-  };
+  /**
+   * Zoom/pan that centres the whole floor in the viewport with a comfortable
+   * gutter.
+   *
+   * The old version derived bounds from the raw (x, y) points plus a flat
+   * 110px margin — but (x, y) is a table's top-left, not its centre, and a
+   * table is 88–180px wide — so the bounds were wrong in both directions, and
+   * it then wrote the pan in screen pixels into a transform that consumed it in
+   * scaled units. Combined, that put a phone's 54%-zoom floor half off the
+   * right edge with dead space above and below.
+   */
+  const computeFit = useCallback((cw: number, ch: number) => {
+    if (!floorBounds || cw === 0 || ch === 0) return null;
+    const narrow = cw < 640;
+    const gutter = narrow ? 16 : 40;
 
-  return (
-    <div className="w-full flex flex-col bg-slate-100 text-slate-900 select-none overflow-hidden relative">
-      {/* Main Floor Canvas Container */}
-      <div
-        onMouseDown={handleMouseDown}
-        onMouseMove={handleMouseMove}
-        onMouseUp={handleMouseUp}
-        onTouchStart={handleTouchStart}
-        onTouchMove={handleTouchMove}
-        onTouchEnd={handleTouchEnd}
-        style={{
-          width: '100%',
-          height: 'calc(100vh - 72px - 64px)',
-          position: 'relative',
-          overflow: 'hidden',
-          backgroundColor: '#F8FAFC',
-          backgroundImage: 'radial-gradient(#cbd5e1 1.2px, transparent 1.2px)',
-          backgroundSize: '20px 20px',
-        }}
-        className="cursor-grab active:cursor-grabbing"
-      >
-        {/* Floating Glassmorphism Floor Switcher */}
-        {floors.length > 1 && (
-          <div className="absolute top-6 left-6 z-40 flex items-center gap-1.5 bg-white/90 border border-slate-200 p-1.5 rounded-2xl shadow-xl backdrop-blur-md">
-            <Layers className="w-4 h-4 text-amber-600 ml-1 mr-0.5" />
-            {floors.map((f) => (
-              <button
-                key={f}
-                onClick={() => setActiveFloor(f)}
-                className={`px-3 py-1.5 text-xs font-bold rounded-xl transition-all ${
-                  activeFloor === f
-                    ? 'bg-amber-500 text-white shadow-xs'
-                    : 'text-slate-600 hover:text-slate-900 hover:bg-slate-100'
+    // On a phone, legibility beats completeness.
+    //
+    // Fitting a typical 5×2 floor to 375px lands at ~57%: an 88px table renders
+    // at 50px with a 9px label, which is neither readable nor a comfortable tap
+    // target. Holding a floor at MIN_FIT_ZOOM_NARROW keeps tables at ~70px with
+    // a ~13px label — you pan to reach whatever falls outside the viewport,
+    // which is how any map on a phone works. On a tablet or a counter terminal
+    // there's room to show the whole floor, so it fits properly there.
+    const minFit = narrow ? MIN_FIT_ZOOM_NARROW : MIN_ZOOM;
+    const zoom = clamp(
+      Math.min((cw - gutter * 2) / floorBounds.width, (ch - gutter * 2) / floorBounds.height),
+      minFit,
+      1.4,
+    );
+    const scaledW = floorBounds.width * zoom;
+    const scaledH = floorBounds.height * zoom;
+
+    // An axis that still fits gets centred; one that overflows starts at the
+    // gutter, so you open on the top-left of the room and pan from there rather
+    // than in the middle of it with tables cut off on both sides.
+    const x = scaledW <= cw - gutter * 2
+      ? (cw - scaledW) / 2 - floorBounds.minX * zoom
+      : gutter - floorBounds.minX * zoom;
+
+    // Vertically, a floor that fits is centred on a tablet or desktop, where the
+    // spare room reads as breathing space — but top-aligned on a phone, where a
+    // wide layout on a tall portrait screen leaves so much slack that centring
+    // strands the tables in the middle with dead space above AND below.
+    const y = scaledH > ch - gutter * 2 || narrow
+      ? gutter - floorBounds.minY * zoom
+      : (ch - scaledH) / 2 - floorBounds.minY * zoom;
+
+    return { zoom, x, y };
+  }, [floorBounds]);
+
+  const handleResetZoom = useCallback(() => {
+    const el = canvasContainerRef.current;
+    if (!el) return;
+    const r = el.getBoundingClientRect();
+    const next = computeFit(r.width, r.height);
+    if (next) setView(next);
+  }, [computeFit]);
+
+  // Fit on first paint of a floor, and on resize/rotation. Keyed on the table
+  // COUNT, not the array: `status` changes the array's identity on every socket
+  // push, and refitting then would yank the view out from under a cashier
+  // mid-task. Table positions don't move during service.
+  useEffect(() => {
+    const container = canvasContainerRef.current;
+    if (!container || floorTables.length === 0) return;
+    const fit = () => {
+      const r = container.getBoundingClientRect();
+      const next = computeFit(r.width, r.height);
+      if (next) setView(next);
+    };
+    fit();
+    const ro = new ResizeObserver(fit);
+    ro.observe(container);
+    return () => ro.disconnect();
+    // `isNarrow` is a dependency because the canvas is not rendered at all in
+    // the phone branch — `canvasContainerRef.current` is null there, so this
+    // effect bails out early. Crossing the breakpoint the other way (a tablet
+    // rotated to landscape) mounts a brand new container element, and without
+    // this dep the effect wouldn't re-run: no fit, no ResizeObserver, and the
+    // floor sat at its initial translate(0,0) scale(1) in the corner.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeFloor, floorTables.length, isNarrow, narrowView, wideView]);
+
+  // The table detail sheets and modals, shared by both the canvas and the
+  // phone list — they are driven by `selectedTable`, not by which layout is
+  // on screen, so neither branch should own them.
+  const tableDetailPanels = (
+    <>
+    {/* ── ASSIGN WAITER SHEET ────────────────────────────────────────────── */}
+    {selectedTable && popupOrder && (
+      <AssignWaiterSheet
+        isOpen={isAssignWaiterOpen}
+        onClose={() => setIsAssignWaiterOpen(false)}
+        orderId={popupOrder.id}
+        tableLabel={selectedTable.label}
+        branchId={branchId}
+        currentWaiterId={popupOrder.assignedWaiterId}
+      />
+    )}
+
+    {/* TABLE DETAIL POPUP FOR OCCUPIED / BILL REQUESTED TABLES */}
+    {selectedTable && (selectedTable.status === 'OCCUPIED' || selectedTable.status === 'BILL_REQUESTED' || selectedTable.status === 'READY') && (
+      <Modal isOpen onClose={() => setSelectedTable(null)} label={`Table ${selectedTable.label}`} sheetOnMobile className="max-w-[420px]">
+        <div className="p-5 space-y-4 overflow-y-auto">
+
+        <div className="flex items-center justify-between border-b border-line pb-3">
+          <div>
+            <div className="flex items-center gap-2">
+              <h3 className="text-lg font-semibold text-ink">{selectedTable.label}</h3>
+              <span
+                className={`text-[10px] font-bold px-2 py-0.5 rounded-full ${
+                  selectedTable.status === 'BILL_REQUESTED'
+                    ? 'bg-brand/10 text-brand-strong border border-brand/25'
+                    : 'bg-info/10 text-info border border-info/25'
                 }`}
               >
-                Floor {f}
+                {selectedTable.status === 'BILL_REQUESTED' ? 'Bill Requested' : 'Occupied'}
+              </span>
+            </div>
+            <p className="text-xs text-ink-3 flex items-center gap-2 mt-1">
+              <Users className="w-3.5 h-3.5" /> {selectedTable.capacity} Seats
+            </p>
+          </div>
+          <button
+            onClick={() => setSelectedTable(null)}
+            aria-label="Close table details" className="w-11 h-11 flex items-center justify-center rounded-lg text-ink-4 hover:text-ink hover:bg-sunken transition-colors"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+
+        <div className="space-y-2">
+          {popupLoading ? (
+            <div className="flex items-center justify-center py-6 gap-2 text-xs font-semibold text-ink-3">
+              <Loader2 className="w-4 h-4 animate-spin" />
+              <span>Loading active order...</span>
+            </div>
+          ) : popupError ? (
+            <div className="bg-danger/10 border border-danger/25 rounded-xl p-3 space-y-2 text-center">
+              <p className="text-xs text-danger font-semibold">Couldn't load this table's order.</p>
+              <button
+                onClick={() => fetchActiveOrder(selectedTable.id)}
+                className="text-xs font-bold text-danger underline hover:opacity-80"
+              >
+                Retry
               </button>
-            ))}
+            </div>
+          ) : popupOrder ? (
+            <div className="bg-sunken border border-line rounded-xl p-3 space-y-2 text-xs">
+              <div className="flex justify-between items-center text-ink-3 font-medium pb-1.5 border-b border-line">
+                <span>Order #{popupOrder.orderNumber || popupOrder.id?.slice(-4)}</span>
+                <span className="text-ink font-bold tabular-nums">
+                  {formatPKR(popupOrder.total || popupOrder.totalAmount || 0)}
+                </span>
+              </div>
+              <div className="max-h-[32dvh] overflow-y-auto space-y-1 pr-1">
+                {popupOrder.items?.map((item: any, idx: number) => (
+                  <div key={idx} className="flex justify-between text-ink-2">
+                    <span>
+                      {item.quantity}x {item.name || item.item?.name || item.menuItem?.name || 'Item'}
+                    </span>
+                    <span className="text-ink-3 font-medium tabular-nums">
+                      {formatPKR((item.subtotal || (item.unitPrice * item.quantity)) || 0)}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            </div>
+          ) : (
+            <div className="bg-sunken border border-line rounded-xl p-3 text-center text-xs text-ink-3 font-medium">
+              Tap Add Items to start adding
+            </div>
+          )}
+        </div>
+
+        <div className="grid grid-cols-1 gap-2 pt-1">
+          {/* Spec Part 11 — View Mode: no add-items, no payment. Print Bill
+              and Assign Waiter stay; the rest becomes an "open a shift" prompt. */}
+          {isViewMode() ? (
+            <button
+              onClick={() => router.push('/pos/shift/open')}
+              className="w-full flex flex-col items-center justify-center gap-0.5 py-2 px-3 bg-info/10 border border-info/25 text-info font-bold text-xs rounded-xl transition-all leading-tight"
+            >
+              Open a shift to add items or take payment
+              <span className="text-[9px] font-medium text-info/70">You’re in view-only mode</span>
+            </button>
+          ) : (
+            <button
+              onClick={() => {
+                router.push(
+                  `/pos/order?type=dine-in&tableId=${selectedTable.id}&orderId=${popupOrder?.id || ''}&tableLabel=${encodeURIComponent(selectedTable.label)}`
+                );
+              }}
+              className="w-full flex items-center justify-center gap-2 min-h-11 py-2.5 px-3 bg-brand hover:bg-brand-strong text-on-brand font-bold text-xs rounded-xl shadow-xs transition-all"
+            >
+              <Plus className="w-4 h-4" />
+              <span>Add Items</span>
+            </button>
+          )}
+
+          <div className={`grid ${isViewMode() ? 'grid-cols-1' : 'grid-cols-2'} gap-2`}>
+            <button
+              onClick={handlePrintBill}
+              className="flex items-center justify-center gap-1.5 min-h-11 py-2.5 px-3 bg-surface hover:bg-sunken text-ink-2 font-bold text-xs rounded-xl transition-all border border-line-strong"
+            >
+              <Printer className="w-3.5 h-3.5 text-ink-3" />
+              <span>Print Bill</span>
+            </button>
+
+            {!isViewMode() && (
+            <button
+              onClick={() => {
+                if (!popupOrder) {
+                  toast.error('No active order to collect payment for');
+                  return;
+                }
+                if (popupLoading) {
+                  toast.error('Still loading this order — try again in a moment');
+                  return;
+                }
+                // PaymentModal computes the charge entirely from the
+                // `items` it's given, falling back to the shared cart
+                // store (empty, since this isn't the order-builder screen)
+                // when it's handed none — opening it against a
+                // stale/empty item list is how "Collect Payment" ends up
+                // showing PKR 0 for a real order.
+                if (!popupOrder.items || popupOrder.items.length === 0) {
+                  toast.error("Couldn't load this order's items — close and reopen the table to retry");
+                  return;
+                }
+                setIsPaymentOpen(true);
+              }}
+              disabled={popupLoading}
+              className="flex items-center justify-center gap-1.5 min-h-11 py-2.5 px-3 bg-brand hover:bg-brand-strong text-on-brand font-bold text-xs rounded-xl transition-all shadow-xs disabled:opacity-50"
+            >
+              <CreditCard className="w-3.5 h-3.5" />
+              <span>Collect Payment</span>
+            </button>
+            )}
+          </div>
+
+          {/* Assign Waiter Button */}
+          <button
+            onClick={() => setIsAssignWaiterOpen(true)}
+            className="w-full flex items-center justify-center gap-1.5 min-h-11 py-2.5 px-3 bg-surface hover:bg-sunken text-ink-2 font-bold text-xs rounded-xl transition-all border border-line-strong"
+          >
+            {popupOrder?.assignedWaiterId ? (
+              <>
+                <div className="flex flex-col items-center">
+                  <span className="flex items-center gap-1.5 text-info"><User className="w-3.5 h-3.5" /> Assigned: {popupOrder.assignedWaiterName}</span>
+                  <span className="text-[9px] text-ink-3 font-medium">Reassign Waiter</span>
+                </div>
+              </>
+            ) : (
+              <>
+                <UserPlus className="w-3.5 h-3.5 text-info" />
+                <span>Assign to Waiter</span>
+              </>
+            )}
+          </button>
+        </div>
+        </div>
+      </Modal>
+    )}
+
+    {/* POPUP FOR RESERVED TABLES */}
+    {selectedTable && selectedTable.status === 'RESERVED' && (
+      <Modal isOpen onClose={() => setSelectedTable(null)} label={`Table ${selectedTable.label}`} sheetOnMobile className="max-w-[420px]">
+        <div className="p-5 space-y-4 overflow-y-auto">
+
+        <div className="flex items-center justify-between">
+          <div className="flex items-center gap-2 text-special">
+            <ShieldAlert className="w-5 h-5" />
+            <h3 className="text-base font-bold text-ink">{selectedTable.label}</h3>
+          </div>
+          <button
+            onClick={() => setSelectedTable(null)}
+            aria-label="Close table details" className="w-11 h-11 flex items-center justify-center text-ink-4 hover:text-ink"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+
+        <p className="text-xs text-ink-3">This table is reserved.</p>
+
+        <button
+          onClick={() => setShowOverrideModal(true)}
+          className="w-full flex items-center justify-center gap-2 min-h-11 py-2 px-3 bg-special hover:brightness-95 text-white font-bold text-xs rounded-xl shadow-xs transition-all"
+        >
+          <ShieldAlert className="w-3.5 h-3.5" />
+          <span>Override (Manager PIN)</span>
+        </button>
+        </div>
+      </Modal>
+    )}
+
+    {/* POPUP FOR DIRTY TABLES */}
+    {selectedTable && selectedTable.status === 'DIRTY' && (
+      <Modal isOpen onClose={() => setSelectedTable(null)} label={`Table ${selectedTable.label}`} sheetOnMobile className="max-w-[420px]">
+        <div className="p-5 space-y-4 overflow-y-auto">
+
+        <div className="flex items-center justify-between">
+          <div className="flex items-center gap-2 text-ink-3">
+            <Sparkles className="w-5 h-5" />
+            <h3 className="text-base font-bold text-ink">{selectedTable.label}</h3>
+          </div>
+          <button
+            onClick={() => setSelectedTable(null)}
+            aria-label="Close table details" className="w-11 h-11 flex items-center justify-center text-ink-4 hover:text-ink"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+
+        <p className="text-xs text-ink-3">This table is marked as dirty.</p>
+
+        <button
+          onClick={() => handleMarkAsFree(selectedTable.id)}
+          className="w-full flex items-center justify-center gap-2 min-h-11 py-2.5 px-3 bg-ok hover:bg-ok text-white font-bold text-xs rounded-xl shadow-xs transition-all"
+        >
+          <CheckCircle2 className="w-4 h-4" />
+          <span>Mark as Free</span>
+        </button>
+        </div>
+      </Modal>
+    )}
+
+    {/* Manager PIN Override Modal */}
+    {showOverrideModal && selectedTable && (
+      <AdminPinModal
+        onClose={() => setShowOverrideModal(false)}
+        onSuccess={async () => {
+          setShowOverrideModal(false);
+          // This clears the RESERVED override, not a cleaning timer —
+          // handleMarkAsFree (markTableCleaned) only ever touches
+          // lastCompletedAt, so it left the reservation itself in place
+          // while toasting "Table marked as Free". setTableStatus with an
+          // empty status clears statusOverride AND (per its own reducer)
+          // the cleaning-timer anchor in one event, so the table actually
+          // reaches FREE instead of re-deriving back to RESERVED/DIRTY.
+          await setTableStatus(selectedTable.id, '');
+          toast.success('Reservation cleared');
+          setSelectedTable(null);
+        }}
+      />
+    )}
+
+    {/* Payment Modal */}
+    {isPaymentOpen && popupOrder && selectedTable && (
+      <PaymentModal
+        isOpen={isPaymentOpen}
+        orderId={popupOrder.id}
+        orderNumber={popupOrder.orderNumber}
+        orderTotal={popupOrder.total ?? popupOrder.totalAmount ?? 0}
+        orderItems={popupOrder.items ? popupOrder.items.map((i: any) => `${i.quantity}x ${i.name || i.itemName || 'Item'}`).join(' · ') : 'Items'}
+        items={popupOrder.items || []}
+        tableLabel={selectedTable?.label}
+        tableId={selectedTable.id}
+        customerId={popupOrder.customerId || undefined}
+        sentToKitchen={popupOrder.status !== 'PENDING'}
+        onClose={() => setIsPaymentOpen(false)}
+        onSuccess={async () => {
+          setIsPaymentOpen(false);
+          await handleMarkAsFree(selectedTable.id);
+          toast.success('Payment collected & table freed');
+        }}
+      />
+    )}
+    </>
+  );
+
+  const matchesTable = (t: { label: string; status?: string }) =>
+    (!tableSearch.trim() || t.label.toLowerCase().includes(tableSearch.trim().toLowerCase())) &&
+    (statusFilter === 'ALL' || t.status?.toUpperCase() === statusFilter);
+  const visibleTables = floorTables.filter(matchesTable);
+  const tableToolbar = (
+    <div className="shrink-0 bg-surface border-b border-line px-3 sm:px-6 py-3 space-y-3">
+      <div className="flex flex-wrap items-center gap-3">
+        <label className="relative w-full sm:w-72 sm:shrink-0">
+          <Search size={17} className="absolute left-3 top-3.5 text-ink-3" />
+          <input aria-label="Find a table" placeholder="Find a table" value={tableSearch} onChange={e => setTableSearch(e.target.value)} className="w-full h-11 rounded-lg border border-line bg-canvas pl-10 pr-3 text-[16px] focus:outline-none focus:ring-2 focus:ring-brand/30" />
+        </label>
+        <select aria-label="Choose floor" value={activeFloor} onChange={e => setActiveFloor(Number(e.target.value))} className="h-11 min-w-0 rounded-lg border border-line bg-surface px-3 text-sm font-medium">
+          {floors.map(f => <option key={f} value={f}>Floor {f}</option>)}
+        </select>
+        <div className="inline-flex ml-auto rounded-lg border border-line bg-canvas p-1">
+          {(['list', 'plan'] as const).map(mode => <button key={mode} aria-pressed={showList === (mode === 'list')} aria-label={mode === 'list' ? 'Show table cards' : 'Show floor plan'} onClick={() => {
+              if (isNarrow) { setNarrowView(mode); localStorage.setItem('pos_tables_view', mode); }
+              else { setWideView(mode); localStorage.setItem('pos_tables_view_wide', mode); }
+            }} className={`h-11 px-2 sm:px-3 rounded-md inline-flex items-center gap-1 sm:gap-2 text-sm font-medium ${showList === (mode === 'list') ? 'bg-surface text-ink shadow-sm' : 'text-ink-3'}`}>
+            {mode === 'list' ? <Rows3 size={17} /> : <MapIcon size={17} />}<span className="inline">{mode === 'list' ? 'Cards' : 'Floor plan'}</span>
+          </button>)}
+        </div>
+      </div>
+      <div className="flex gap-2 overflow-x-auto no-scrollbar" role="group" aria-label="Filter tables by status">
+        {(['ALL', 'FREE', 'OCCUPIED', 'BILL_REQUESTED', 'RESERVED', 'DIRTY'] as const).map(status => {
+          const count = status === 'ALL' ? floorTables.length : floorTables.filter(t => t.status?.toUpperCase() === status).length;
+          const label = status === 'ALL' ? 'All tables' : status === 'FREE' ? 'Available' : status === 'BILL_REQUESTED' ? 'Bill requested' : status === 'DIRTY' ? 'To clean' : status === 'RESERVED' ? 'Reserved' : 'Occupied';
+          return <button key={status} aria-pressed={statusFilter === status} onClick={() => setStatusFilter(status)} className={`h-11 shrink-0 px-3 inline-flex items-center gap-2 rounded-lg text-[13px] font-medium border ${statusFilter === status ? 'bg-ink text-white border-ink' : 'border-transparent text-ink-3 hover:bg-canvas'}`}>
+            {status !== 'ALL' && <span className={`w-1.5 h-1.5 rounded-full ${TABLE_TONE[status].dot}`} />}{label}<span className="opacity-70 tabular-nums">{count}</span>
+          </button>;
+        })}
+      </div>
+    </div>
+  );
+
+  if (showList) {
+    return (
+      <div className="w-full h-full flex flex-col bg-canvas text-ink select-none overflow-hidden">
+        {tableToolbar}
+        <TableListView tables={listRows.filter(matchesTable)} onTap={(row) => {
+          const table = floorTables.find((t) => t.id === row.id);
+          if (table) handleTableTap(table);
+        }} />
+        {tableDetailPanels}
+      </div>
+    );
+  }
+
+  return (
+    <div className="w-full h-full flex flex-col bg-canvas text-ink select-none overflow-hidden relative">
+      {tableToolbar}
+      <div className="shrink-0 px-4 sm:px-6 pt-4 pb-2"><p className="text-sm font-semibold text-ink">Floor {activeFloor}</p><p className="mt-1 text-xs text-ink-3">{visibleTables.length} tables · Select a table to start or view an order</p></div>
+      {/* Main Floor Canvas Container. height:100% (not the old hardcoded
+          calc(100vh - 72px - 64px)) — this root now fills POSLayout's
+          already-correctly-sized flex-1 content slot via h-full above, so
+          this just needs to fill its parent rather than re-deriving the
+          shell heights itself (see the same fix + reasoning in
+          HomeDashboard.tsx). */}
+      <div
+        ref={canvasContainerRef}
+        onPointerDown={handlePointerDown}
+        onPointerMove={handlePointerMove}
+        onPointerUp={endPointer}
+        onPointerCancel={endPointer}
+        onWheel={handleWheel}
+        style={{
+          width: '100%',
+          flex: 1,
+          minHeight: 0,
+          position: 'relative',
+          overflow: 'hidden',
+          // A flat colour read as an empty, unfinished page rather than a
+          // floor you can pan and zoom — the size/position math below was
+          // already computed for a panning dot grid, but the image itself
+          // was switched off, leaving a blank canvas with dead math behind
+          // it. Restored: the same quiet dot-grid language design/floor
+          // tools use for "this is a draggable surface," at the app's own
+          // border colour so it stays in the background, not textured
+          // wallpaper.
+          backgroundColor: 'var(--pos-bg-base)',
+          backgroundImage: 'radial-gradient(circle, var(--pos-border) 1px, transparent 1px)',
+          backgroundSize: `${24 * view.zoom}px ${24 * view.zoom}px`,
+          backgroundPosition: `${view.x}px ${view.y}px`,
+          // Without this the browser's own pan/zoom fights every gesture the
+          // handlers are trying to interpret — the single biggest reason the
+          // floor plan felt broken on a phone.
+          touchAction: 'none',
+        }}
+        className={isPanning ? 'cursor-grabbing' : 'cursor-grab'}
+      >
+        {visibleTables.length === 0 && (
+          <div className="absolute inset-0 flex flex-col items-center justify-center text-center pointer-events-none">
+            <ServiceIllustration kind="floor" className="w-36 h-28 mb-2" />
+            <p className="text-[14px] text-ink-3">No tables match. Try another filter.</p>
           </div>
         )}
-
-        {/* Transform Scale & Pan Wrapper */}
+        {/* Transform wrapper. `translate() scale()`, in that order — see the
+            `view` comment at the top of this component for why the order is
+            load-bearing. `inset: 0` rather than a hardcoded 1200×700 design
+            surface: the surface only ever needed to be a positioning context
+            for absolutely-placed tables, and a fixed size meant a floor plan
+            laid out beyond it was simply unreachable. */}
         <div
           style={{
-            transform: `scale(${zoomLevel}) translate(${panX}px, ${panY}px)`,
+            transform: `translate(${view.x}px, ${view.y}px) scale(${view.zoom})`,
             transformOrigin: '0 0',
-            transition: isPanning ? 'none' : 'transform 0.1s ease-out',
-            width: '1200px',
-            height: '700px',
+            transition: isPanning ? 'none' : 'transform 120ms ease-out',
             position: 'absolute',
+            inset: 0,
+            willChange: 'transform',
           }}
         >
-          {floorTables.map((table) => (
+          {visibleTables.map((table) => (
             <div
               key={table.id}
               data-testid="table-node"
               data-table-status={(table.status || 'FREE').toLowerCase()}
               style={{
                 position: 'absolute',
-                left: `${table.x - 20}px`,
-                top: `${table.y - 20}px`,
+                left: `${table.x - CHAIR_PAD}px`,
+                top: `${table.y - CHAIR_PAD}px`,
               }}
             >
               <PremiumTable
@@ -533,7 +1113,7 @@ export default function ClientTableMap() {
               {/* Waiter Avatar Indicator directly on the floor map table */}
               {table.assignedWaiterName && table.status !== 'FREE' && table.status !== 'AVAILABLE' && (
                 <div 
-                  className="absolute -bottom-1 -left-1 w-5 h-5 rounded-full flex items-center justify-center text-white text-[9px] font-bold shadow-md border-[1.5px] border-white z-10"
+                  className="absolute bottom-3 left-3 w-6 h-6 rounded-full grid place-items-center text-white text-[10px] font-semibold border-2 border-surface z-20"
                   style={{ backgroundColor: table.assignedWaiterColor || '#3b82f6' }}
                   title={`Waiter: ${table.assignedWaiterName}`}
                 >
@@ -551,32 +1131,32 @@ export default function ClientTableMap() {
         </div>
 
         {/* Floating Glassmorphism Zoom Controls */}
-        <div className="absolute bottom-6 right-6 z-40 flex items-center gap-1.5 bg-white/90 border border-slate-200 p-1.5 rounded-2xl shadow-xl backdrop-blur-md">
+        <div className="absolute bottom-5 right-5 z-40 flex items-center gap-0.5 bg-surface border border-line p-1 rounded-xl shadow-[0_2px_8px_rgba(15,23,42,0.06)]">
           <button
             type="button"
             onClick={handleZoomOut}
             title="Zoom Out"
-            className="p-2 rounded-xl text-slate-600 hover:text-slate-900 hover:bg-slate-100 transition-colors"
+            className="w-11 h-11 grid place-items-center rounded-lg text-ink-2 hover:text-ink hover:bg-sunken transition-colors"
           >
             <ZoomOut className="w-4 h-4" />
           </button>
-          <span className="text-xs font-bold text-slate-700 w-12 text-center">
-            {Math.round(zoomLevel * 100)}%
+          <span className="text-[12.5px] font-semibold text-ink-2 w-12 text-center tabular-nums">
+            {Math.round(view.zoom * 100)}%
           </span>
           <button
             type="button"
             onClick={handleZoomIn}
             title="Zoom In"
-            className="p-2 rounded-xl text-slate-600 hover:text-slate-900 hover:bg-slate-100 transition-colors"
+            className="w-11 h-11 grid place-items-center rounded-lg text-ink-2 hover:text-ink hover:bg-sunken transition-colors"
           >
             <ZoomIn className="w-4 h-4" />
           </button>
-          <div className="h-4 w-px bg-slate-200 my-auto" />
+          <div className="h-5 w-px bg-line mx-0.5" />
           <button
             type="button"
             onClick={handleResetZoom}
             title="Reset View"
-            className="p-2 rounded-xl text-slate-600 hover:text-slate-900 hover:bg-slate-100 transition-colors"
+            className="w-11 h-11 grid place-items-center rounded-lg text-ink-2 hover:text-ink hover:bg-sunken transition-colors"
           >
             <RotateCcw className="w-4 h-4" />
           </button>
@@ -584,285 +1164,7 @@ export default function ClientTableMap() {
 
       </div>
 
-      {/* ── ASSIGN WAITER SHEET ────────────────────────────────────────────── */}
-      {selectedTable && popupOrder && (
-        <AssignWaiterSheet
-          isOpen={isAssignWaiterOpen}
-          onClose={() => setIsAssignWaiterOpen(false)}
-          orderId={popupOrder.id}
-          tableLabel={selectedTable.label}
-          branchId={branchId}
-          currentWaiterId={popupOrder.assignedWaiterId}
-        />
-      )}
-
-      {/* TABLE DETAIL POPUP FOR OCCUPIED / BILL REQUESTED TABLES */}
-      {selectedTable && (selectedTable.status === 'OCCUPIED' || selectedTable.status === 'BILL_REQUESTED' || selectedTable.status === 'READY') && (
-        <div
-          style={getPopupPosition(selectedTable)}
-          className="fixed z-50 w-80 bg-white border border-slate-200 rounded-2xl shadow-2xl p-5 space-y-4 text-slate-900 backdrop-blur-xl animate-in fade-in zoom-in-95 duration-150"
-        >
-          <div className="flex items-center justify-between border-b border-slate-100 pb-3">
-            <div>
-              <div className="flex items-center gap-2">
-                <h3 className="text-lg font-black text-slate-900">{selectedTable.label}</h3>
-                <span
-                  className={`text-[10px] font-extrabold px-2 py-0.5 rounded-full ${
-                    selectedTable.status === 'BILL_REQUESTED'
-                      ? 'bg-blue-50 text-blue-700 border border-blue-200'
-                      : 'bg-rose-50 text-rose-700 border border-rose-200'
-                  }`}
-                >
-                  {selectedTable.status === 'BILL_REQUESTED' ? 'Bill Requested' : 'Occupied'}
-                </span>
-              </div>
-              <p className="text-xs text-slate-500 flex items-center gap-2 mt-1">
-                <Users className="w-3.5 h-3.5" /> {selectedTable.capacity} Seats
-              </p>
-            </div>
-            <button
-              onClick={() => setSelectedTable(null)}
-              className="p-1 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-100 transition-colors"
-            >
-              <X className="w-4 h-4" />
-            </button>
-          </div>
-
-          <div className="space-y-2">
-            {popupLoading ? (
-              <div className="flex items-center justify-center py-6 gap-2 text-xs font-semibold text-slate-500">
-                <Loader2 className="w-4 h-4 text-amber-600 animate-spin" />
-                <span>Loading active order...</span>
-              </div>
-            ) : popupError ? (
-              <div className="bg-rose-50 border border-rose-200 rounded-xl p-3 space-y-2 text-center">
-                <p className="text-xs text-rose-700 font-semibold">Couldn't load this table's order.</p>
-                <button
-                  onClick={() => fetchActiveOrder(selectedTable.id)}
-                  className="text-xs font-bold text-rose-700 underline hover:text-rose-900"
-                >
-                  Retry
-                </button>
-              </div>
-            ) : popupOrder ? (
-              <div className="bg-slate-50 border border-slate-200 rounded-xl p-3 space-y-2 text-xs">
-                <div className="flex justify-between items-center text-slate-500 font-medium pb-1.5 border-b border-slate-200">
-                  <span>Order #{popupOrder.orderNumber || popupOrder.id?.slice(-4)}</span>
-                  <span className="text-amber-600 font-extrabold">
-                    Rs. {(popupOrder.total || popupOrder.totalAmount || 0).toLocaleString()}
-                  </span>
-                </div>
-                <div className="max-h-24 overflow-y-auto space-y-1 pr-1">
-                  {popupOrder.items?.map((item: any, idx: number) => (
-                    <div key={idx} className="flex justify-between text-slate-700">
-                      <span>
-                        {item.quantity}x {item.name || item.item?.name || item.menuItem?.name || 'Item'}
-                      </span>
-                      <span className="text-slate-500 font-medium">
-                        Rs. {((item.subtotal || (item.unitPrice * item.quantity)) || 0).toLocaleString()}
-                      </span>
-                    </div>
-                  ))}
-                </div>
-              </div>
-            ) : (
-              <div className="bg-slate-50 border border-slate-200 rounded-xl p-3 text-center text-xs text-slate-500 font-medium">
-                Tap Add Items to start adding
-              </div>
-            )}
-          </div>
-
-          <div className="grid grid-cols-1 gap-2 pt-1">
-            {/* Spec Part 11 — View Mode: no add-items, no payment. Print Bill
-                and Assign Waiter stay; the rest becomes an "open a shift" prompt. */}
-            {isViewMode() ? (
-              <button
-                onClick={() => router.push('/pos/shift/open')}
-                className="w-full flex flex-col items-center justify-center gap-0.5 py-2 px-3 bg-sky-50 border border-sky-200 text-sky-700 font-bold text-xs rounded-xl transition-all leading-tight"
-              >
-                Open a shift to add items or take payment
-                <span className="text-[9px] font-medium text-sky-500">You’re in view-only mode</span>
-              </button>
-            ) : (
-              <button
-                onClick={() => {
-                  router.push(
-                    `/pos/order?type=dine-in&tableId=${selectedTable.id}&orderId=${popupOrder?.id || ''}&tableLabel=${encodeURIComponent(selectedTable.label)}`
-                  );
-                }}
-                className="w-full flex items-center justify-center gap-2 py-2.5 px-3 bg-amber-500 hover:bg-amber-600 text-white font-bold text-xs rounded-xl shadow-xs transition-all"
-              >
-                <Plus className="w-4 h-4" />
-                <span>Add Items</span>
-              </button>
-            )}
-
-            <div className={`grid ${isViewMode() ? 'grid-cols-1' : 'grid-cols-2'} gap-2`}>
-              <button
-                onClick={handlePrintBill}
-                className="flex items-center justify-center gap-1.5 py-2.5 px-3 bg-slate-100 hover:bg-slate-200 text-slate-800 font-bold text-xs rounded-xl transition-all border border-slate-200"
-              >
-                <Printer className="w-3.5 h-3.5 text-blue-600" />
-                <span>Print Bill</span>
-              </button>
-
-              {!isViewMode() && (
-              <button
-                onClick={() => {
-                  if (!popupOrder) {
-                    toast.error('No active order to collect payment for');
-                    return;
-                  }
-                  if (popupLoading) {
-                    toast.error('Still loading this order — try again in a moment');
-                    return;
-                  }
-                  // PaymentModal computes the charge entirely from the
-                  // `items` it's given, falling back to the shared cart
-                  // store (empty, since this isn't the order-builder screen)
-                  // when it's handed none — opening it against a
-                  // stale/empty item list is how "Collect Payment" ends up
-                  // showing PKR 0 for a real order.
-                  if (!popupOrder.items || popupOrder.items.length === 0) {
-                    toast.error("Couldn't load this order's items — close and reopen the table to retry");
-                    return;
-                  }
-                  setIsPaymentOpen(true);
-                }}
-                disabled={popupLoading}
-                className="flex items-center justify-center gap-1.5 py-2.5 px-3 bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs rounded-xl transition-all shadow-xs disabled:opacity-50"
-              >
-                <CreditCard className="w-3.5 h-3.5" />
-                <span>Collect Payment</span>
-              </button>
-              )}
-            </div>
-
-            {/* Assign Waiter Button */}
-            <button
-              onClick={() => setIsAssignWaiterOpen(true)}
-              className="w-full flex items-center justify-center gap-1.5 py-2.5 px-3 bg-white hover:bg-slate-50 text-slate-800 font-bold text-xs rounded-xl transition-all border border-slate-200"
-            >
-              {popupOrder?.assignedWaiterId ? (
-                <>
-                  <div className="flex flex-col items-center">
-                    <span className="flex items-center gap-1.5 text-blue-600"><User className="w-3.5 h-3.5" /> Assigned: {popupOrder.assignedWaiterName}</span>
-                    <span className="text-[9px] text-slate-500 font-medium">Reassign Waiter</span>
-                  </div>
-                </>
-              ) : (
-                <>
-                  <UserPlus className="w-3.5 h-3.5 text-blue-600" />
-                  <span>Assign to Waiter</span>
-                </>
-              )}
-            </button>
-          </div>
-        </div>
-      )}
-
-      {/* POPUP FOR RESERVED TABLES */}
-      {selectedTable && selectedTable.status === 'RESERVED' && (
-        <div
-          style={getPopupPosition(selectedTable)}
-          className="fixed z-50 w-72 bg-white border border-slate-200 rounded-2xl shadow-2xl p-5 space-y-4 text-slate-900 backdrop-blur-xl animate-in fade-in zoom-in-95 duration-150"
-        >
-          <div className="flex items-center justify-between">
-            <div className="flex items-center gap-2 text-purple-600">
-              <ShieldAlert className="w-5 h-5" />
-              <h3 className="text-base font-bold text-slate-900">{selectedTable.label}</h3>
-            </div>
-            <button
-              onClick={() => setSelectedTable(null)}
-              className="p-1 text-slate-400 hover:text-slate-700"
-            >
-              <X className="w-4 h-4" />
-            </button>
-          </div>
-
-          <p className="text-xs text-slate-600">This table is reserved.</p>
-
-          <button
-            onClick={() => setShowOverrideModal(true)}
-            className="w-full flex items-center justify-center gap-2 py-2 px-3 bg-purple-600 hover:bg-purple-700 text-white font-bold text-xs rounded-xl shadow-xs transition-all"
-          >
-            <ShieldAlert className="w-3.5 h-3.5" />
-            <span>Override (Manager PIN)</span>
-          </button>
-        </div>
-      )}
-
-      {/* POPUP FOR DIRTY TABLES */}
-      {selectedTable && selectedTable.status === 'DIRTY' && (
-        <div
-          style={getPopupPosition(selectedTable)}
-          className="fixed z-50 w-72 bg-white border border-slate-200 rounded-2xl shadow-2xl p-5 space-y-4 text-slate-900 backdrop-blur-xl animate-in fade-in zoom-in-95 duration-150"
-        >
-          <div className="flex items-center justify-between">
-            <div className="flex items-center gap-2 text-amber-600">
-              <Sparkles className="w-5 h-5" />
-              <h3 className="text-base font-bold text-slate-900">{selectedTable.label}</h3>
-            </div>
-            <button
-              onClick={() => setSelectedTable(null)}
-              className="p-1 text-slate-400 hover:text-slate-700"
-            >
-              <X className="w-4 h-4" />
-            </button>
-          </div>
-
-          <p className="text-xs text-slate-600">This table is marked as dirty.</p>
-
-          <button
-            onClick={() => handleMarkAsFree(selectedTable.id)}
-            className="w-full flex items-center justify-center gap-2 py-2.5 px-3 bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs rounded-xl shadow-xs transition-all"
-          >
-            <CheckCircle2 className="w-4 h-4" />
-            <span>Mark as Free</span>
-          </button>
-        </div>
-      )}
-
-      {/* Manager PIN Override Modal */}
-      {showOverrideModal && selectedTable && (
-        <AdminPinModal
-          onClose={() => setShowOverrideModal(false)}
-          onSuccess={async () => {
-            setShowOverrideModal(false);
-            // This clears the RESERVED override, not a cleaning timer —
-            // handleMarkAsFree (markTableCleaned) only ever touches
-            // lastCompletedAt, so it left the reservation itself in place
-            // while toasting "Table marked as Free". setTableStatus with an
-            // empty status clears statusOverride AND (per its own reducer)
-            // the cleaning-timer anchor in one event, so the table actually
-            // reaches FREE instead of re-deriving back to RESERVED/DIRTY.
-            await setTableStatus(selectedTable.id, '');
-            toast.success('Reservation cleared');
-            setSelectedTable(null);
-          }}
-        />
-      )}
-
-      {/* Payment Modal */}
-      {isPaymentOpen && popupOrder && selectedTable && (
-        <PaymentModal
-          isOpen={isPaymentOpen}
-          orderId={popupOrder.id}
-          orderNumber={popupOrder.orderNumber}
-          orderTotal={popupOrder.total ?? popupOrder.totalAmount ?? 0}
-          orderItems={popupOrder.items ? popupOrder.items.map((i: any) => `${i.quantity}x ${i.name || i.itemName || 'Item'}`).join(' · ') : 'Items'}
-          items={popupOrder.items || []}
-          tableLabel={selectedTable?.label}
-          tableId={selectedTable.id}
-          customerId={popupOrder.customerId || undefined}
-          onClose={() => setIsPaymentOpen(false)}
-          onSuccess={async () => {
-            setIsPaymentOpen(false);
-            await handleMarkAsFree(selectedTable.id);
-            toast.success('Payment collected & table freed');
-          }}
-        />
-      )}
+      {tableDetailPanels}
     </div>
   );
 }

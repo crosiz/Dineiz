@@ -5,6 +5,14 @@ import {
 import { useViews, reconcileServerId, emergencyPrune } from './views';
 import { getToken, getPosSession } from '@/lib/pos-session';
 import { toast } from 'sonner';
+import { API_URL, isApiConfigured, API_NOT_CONFIGURED } from '@/lib/api';
+import { getTerminalId } from './event-log';
+import { savedBreaks, replaySavedBreaks } from '@/lib/offline-break';
+import { clearPendingShiftOpen, pendingShiftOpens, isShiftPendingOpen, readPendingShiftOpen, recordShiftAlias, resolveShiftId } from '@/lib/offline-shift';
+import { getBrandingConfig } from '@/lib/branding-store';
+import { cashMovements, replayCashMovements } from '@/lib/offline-cash';
+import { kitchenReadyOperations, replayKitchenReady } from '@/lib/offline-kitchen';
+import { markSessionExpired } from '@/lib/session-guard';
 
 // ─── The outbox: ships local events to the server (spec Part 5) ────────────
 //
@@ -27,20 +35,23 @@ import { toast } from 'sonner';
 // endpoint runs each op through the same domain services the individual REST
 // endpoints use, so there is one code path for the business logic.
 
-const API_URL = process.env.NEXT_PUBLIC_API_URL ?? 'http://localhost:3001';
 
 const DEFAULT_REQUEST_TIMEOUT_MS = 8000;      // spec: hard 8s AbortController
 const DEFAULT_MAX_LIFETIME_MS = EVENT_MAX_LIFETIME_MS; // 24h from event-log.ts
 const BACKOFF_MS = [1000, 2000, 4000, 8000, 16000, 32000];
 const DEGRADED_RETRY_MS = 60000;
+// How long an order with no live items may sit before its events are treated as
+// local-only (see deriveTaskChains). Far longer than createOrder → addItem.
+const EMPTY_ORDER_GRACE_MS = 2 * 60 * 1000;
 const CRITICAL_RETRY_MS = [500, 1000, 2000];  // spec: 3 fast retries for CRITICAL
+// A payment waits longer than everything else — see runCriticalTask.
+const CRITICAL_REQUEST_TIMEOUT_MS = 20000;
 
 // Part 13 — the sync engine's tunables live in console settings and reach
 // the terminal in pos_branding. Read live (cheap) with sane fallbacks.
 function syncCfg(): { requestTimeoutMs: number; maxLifetimeMs: number; maxBatchSize: number } {
   try {
-    const b = JSON.parse(localStorage.getItem('pos_branding') ?? '{}');
-    const p = { ...(b.pos ?? {}), ...b };
+    const p = getBrandingConfig();
     const timeout = Number(p.syncRequestTimeoutMs);
     const lifeHrs = Number(p.syncMaxEventLifetimeHours);
     const batch = Number(p.syncBatchSize);
@@ -57,6 +68,7 @@ function syncCfg(): { requestTimeoutMs: number; maxLifetimeMs: number; maxBatchS
 const CIRCUIT_TRIP_THRESHOLD = 3;
 const CIRCUIT_PROBE_INTERVAL_MS = 15000;
 const CIRCUIT_CLOSE_THRESHOLD = 2;
+const PROBE_TIMEOUT_MS = 5000;
 
 const WATCHDOG_INTERVAL_MS = 60_000;
 const BLOCKED_REEVAL_INTERVAL_MS = 30_000;
@@ -73,7 +85,7 @@ const ADAPTIVE_TIERS = [
 
 type TaskKind =
   | 'CREATE_ORDER' | 'ADD_ITEMS' | 'UPDATE_STATUS' | 'COLLECT_PAYMENT'
-  | 'UPDATE_TABLE_STATUS' | 'REQUEST_BILL' | 'CLEAN_TABLE';
+  | 'UPDATE_TABLE_STATUS' | 'REQUEST_BILL' | 'CLEAN_TABLE' | 'ASSIGN_WAITER';
 
 interface OutboxTask {
   kind: TaskKind;
@@ -82,6 +94,7 @@ interface OutboxTask {
   lane: SyncLane;
   status?: string;                 // UPDATE_STATUS / UPDATE_TABLE_STATUS
   billRequestedAt?: string | null; // REQUEST_BILL
+  waiter?: { waiterId: string | null; waiterName: string | null }; // ASSIGN_WAITER
   // CREATE_ORDER only: the subset of eventIds actually reflected in
   // createOrderBody (ORDER_CREATED + ITEM_ADDED). eventIds may carry other
   // event types too — bundled in only so a create can't outrun them and to
@@ -90,6 +103,11 @@ interface OutboxTask {
   // bill request, so only bodyEventIds may be confirmed when this task
   // succeeds. See deriveTaskChains and confirmShippedEvents.
   bodyEventIds?: string[];
+  // CREATE_ORDER only: this attempt wrote the create marker (see
+  // beginCreateAttempt), so it is the one entitled to withdraw it.
+  ownsCreateMarker?: boolean;
+  // CREATE_ORDER only: the order's line ids when its body was built.
+  bodyLineIds?: string[];
 }
 
 // ─── Module state ────────────────────────────────────────────────────────
@@ -111,6 +129,13 @@ const rttSamples: number[] = [];     // recent batch round-trip times (ms)
 let lastNonTerminalCount = -1;
 let lastProgressAt = Date.now();
 
+// One console error per session for a missing API address, not one per drain.
+let configWarned = false;
+
+// Set for the duration of a CRITICAL task so its requests get the longer budget
+// without threading a timeout through buildOp/shipOps/runTaskViaRest.
+let criticalTimeoutOverrideMs: number | null = null;
+
 // ─── HTTP helpers ────────────────────────────────────────────────────────
 
 function authHeaders(idempotencyKey?: string): Record<string, string> {
@@ -123,11 +148,27 @@ function authHeaders(idempotencyKey?: string): Record<string, string> {
 }
 
 async function fetchWithTimeout(url: string, init: RequestInit, timeoutMs?: number): Promise<Response> {
-  timeoutMs = timeoutMs ?? syncCfg().requestTimeoutMs;
+  timeoutMs = timeoutMs ?? criticalTimeoutOverrideMs ?? syncCfg().requestTimeoutMs;
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  let timedOut = false;
+  const timer = setTimeout(() => { timedOut = true; controller.abort(); }, timeoutMs);
   try {
-    return await fetch(url, { ...init, signal: controller.signal });
+    const res = await fetch(url, { ...init, signal: controller.signal });
+    // Any answer other than "no such endpoint" proves we're talking to the
+    // real API — see classifyHttpError's note on why that distinction is
+    // load-bearing. 401/409/422 all count: only a real API produces them.
+    if (res.status !== 404) markApiReachable();
+    return res;
+  } catch (err: any) {
+    // Our own timeout surfaced as the browser's raw "signal is aborted without
+    // reason", which then became an event's lastError and was shown to a
+    // cashier verbatim in Settings → Sync & Data. Name it for what it is, and
+    // classify it as retryable (it always was, but only by accident of falling
+    // through to the generic non-permanent branch).
+    if (timedOut || err?.name === 'AbortError') {
+      throw new TaskError(`The server did not respond within ${Math.round(timeoutMs / 1000)}s`, false, { timedOut: true });
+    }
+    throw err;
   } finally {
     clearTimeout(timer);
   }
@@ -140,22 +181,54 @@ class TaskError extends Error {
   permanent: boolean;
   authExpired: boolean;
   graceRetries: number; // extra retries before POISON even for a "permanent" error
-  constructor(message: string, permanent: boolean, opts: { authExpired?: boolean; graceRetries?: number } = {}) {
+  // The request went out and no answer came back: the server may or may not
+  // have acted on it. Every other failure is a definite "it did not happen".
+  timedOut: boolean;
+  constructor(message: string, permanent: boolean, opts: { authExpired?: boolean; graceRetries?: number; timedOut?: boolean } = {}) {
     super(message);
     this.permanent = permanent;
     this.authExpired = opts.authExpired ?? false;
     this.graceRetries = opts.graceRetries ?? 0;
+    this.timedOut = opts.timedOut ?? false;
   }
 }
 
 const AUTH_EXPIRED_ERROR = 'AUTH_EXPIRED';
 
+// Has this terminal ever had a 2xx out of the API? Until it has, a 404 is far
+// more likely to mean "we are pointed at the wrong host" than "the server
+// looked and this order isn't there" — and the difference matters enormously,
+// because a permanent classification POISONS the event and then
+// cascadePoisonAggregate kills the whole order. A misconfigured
+// NEXT_PUBLIC_API_URL used to send every request to the POS's own Next server,
+// which 404s everything, which silently destroyed every order punched on that
+// terminal. Set by markApiReachable() on any successful response.
+let apiReachable = false;
+
+function markApiReachable(): void {
+  apiReachable = true;
+}
+
 function classifyHttpError(status: number): TaskError {
   if (status === 401) return new TaskError(AUTH_EXPIRED_ERROR, false, { authExpired: true });
   if (status === 403 || status === 408 || status === 429 || status >= 500) return new TaskError(`HTTP ${status}`, false);
-  // 4xx the request reached the server and it said no. 409 is race-prone
-  // (e.g. a duplicate that resolves itself) so it gets one grace retry;
-  // 400/404/422 poison on the first failure (spec Part 12).
+  if (status === 404) {
+    // Never poisoned a 404 before the API has proved it exists: that's a
+    // deployment/config problem, not a business rejection, and it self-heals.
+    if (!apiReachable) {
+      return new TaskError(
+        'HTTP 404 — the API did not recognise this endpoint. Check this terminal’s API address before anything is discarded.',
+        false,
+      );
+    }
+    // Once we know the API is real, a 404 on a specific resource is usually
+    // genuine — but give it grace retries anyway: an order created seconds ago
+    // can 404 against a lagging read path before its create has settled.
+    return new TaskError('HTTP 404', true, { graceRetries: 2 });
+  }
+  // Other 4xx: the request reached the server and it said no. 409 is
+  // race-prone (a duplicate that resolves itself) so it gets one grace retry;
+  // 400/422 poison on the first failure (spec Part 12).
   return new TaskError(`HTTP ${status}`, true, { graceRetries: status === 409 ? 1 : 0 });
 }
 
@@ -188,11 +261,21 @@ function delayForAttempts(attempts: number): number {
   return BACKOFF_MS[attempts - 1];
 }
 
+// Set by forceSyncNow. Anything that last failed before this moment is due
+// again right away, whatever its backoff says. Without it, a payment that had
+// been refused for hours (an expired sign-in, a long outage) sat on the
+// 60-second retry step after the cause was fixed, and the close-shift screen,
+// which flushes the queue before asking the server for totals, read them
+// before that payment had been sent.
+let forcedDueAt = 0;
+
 function isDue(e: PosEvent, now: number): boolean {
   if (e.syncState === 'QUEUED' || e.syncState === 'BLOCKED') return true;
   if (e.syncState !== 'DEGRADED') return false;
   if (!e.lastAttemptAt) return true;
-  return now - new Date(e.lastAttemptAt).getTime() >= delayForAttempts(e.attempts);
+  const last = new Date(e.lastAttemptAt).getTime();
+  if (last < forcedDueAt) return true;
+  return now - last >= delayForAttempts(e.attempts);
 }
 
 async function deriveTaskChains(): Promise<Map<string, OutboxTask[]>> {
@@ -208,6 +291,16 @@ async function deriveTaskChains(): Promise<Map<string, OutboxTask[]>> {
 
   const chains = new Map<string, OutboxTask[]>();
   const orders = useViews.getState().orders;
+  const createMarkers = await loadCreateMarkers();
+  const markersToClear: string[] = [];
+
+  // State writes this derivation implies. They used to be fired without
+  // `await` from inside the loop, so the chain could be handed back before
+  // IndexedDB had recorded that those events were SUPERSEDED/CONFIRMED — and
+  // the next cycle could re-derive them. Collected here and flushed (awaited)
+  // once, at the end.
+  const toSupersede: string[] = [];
+  const toConfirm: string[] = [];
 
   // Collapse a run of same-type events into a single task keyed on the
   // LATEST; the earlier ones are genuinely obsolete → mark them SUPERSEDED
@@ -215,8 +308,7 @@ async function deriveTaskChains(): Promise<Map<string, OutboxTask[]>> {
   const collapse = (events: PosEvent[]): PosEvent | null => {
     if (events.length === 0) return null;
     const latest = events[events.length - 1];
-    const superseded = events.slice(0, -1).map((e) => e.id);
-    if (superseded.length) markSuperseded(superseded);
+    toSupersede.push(...events.slice(0, -1).map((e) => e.id));
     return latest;
   };
 
@@ -238,17 +330,21 @@ async function deriveTaskChains(): Promise<Map<string, OutboxTask[]>> {
       // TABLE_MERGED / TABLE_SPLIT have no server endpoint yet — local-only.
       const handledTable = new Set([...statusEvents, ...cleanEvents].map((e) => e.id));
       const leftoverTable = events.filter((e) => !handledTable.has(e.id));
-      if (leftoverTable.length) markConfirmed(leftoverTable.map((e) => e.id));
+      if (leftoverTable.length) toConfirm.push(...leftoverTable.map((e) => e.id));
     } else if (aggType === 'SHIFT') {
       // Shift-lifecycle events ship synchronously from their own call sites
       // (POST /api/shifts/:id/open|close, and the pending-sync finalisation in
       // markShiftPendingSync/finalisePendingSyncShiftIfDrained). Recorded here
       // only for the local audit trail — nothing to queue.
-      markConfirmed(events.map((e) => e.id));
+      toConfirm.push(...events.map((e) => e.id));
       continue;
     } else {
       // ORDER
       const order = orders[aggregateId];
+      // A missing projection is not a server acknowledgement. It may still be
+      // rebuilding or waiting for the cached/server order to be imported.
+      // Keep the original event retryable, especially collected payments.
+      if (!order) continue;
       const hasServerId = !!order?.serverId;
 
       if (!hasServerId) {
@@ -289,6 +385,11 @@ async function deriveTaskChains(): Promise<Map<string, OutboxTask[]>> {
           // most ~200ms, or immediate once it lands) re-runs this the moment an
           // item exists, and the create ships whole, atomically, in one request.
           const hasLiveItems = order.items.some((i: any) => !i.voided);
+          // Taken under a shift opened offline that the server hasn't been
+          // told about yet: Order.shiftId is a foreign key, so the create
+          // would be rejected and poison the order. It waits;
+          // registerPendingShiftOpen runs at the start of every drain.
+          if (isShiftPendingOpen(order.shiftId)) continue;
           if (hasLiveItems) {
             const bodyEventIds = events
               .filter((e) => e.type === 'ORDER_CREATED' || e.type === 'ITEM_ADDED')
@@ -298,11 +399,45 @@ async function deriveTaskChains(): Promise<Map<string, OutboxTask[]>> {
               bodyEventIds, lane: laneOf(events),
             });
           } else {
+            // Nothing to create: the order has no live items. Normally that is
+            // the few milliseconds between createOrder and its first addItem,
+            // so wait. But an order that was emptied (every line removed) or
+            // cancelled before it ever synced stays that way, and waiting on it
+            // kept one change "pending" forever: the sync indicator never
+            // cleared and closing the shift reported an order that doesn't
+            // exist. The server never needs to hear about an order that never
+            // held anything, so those events end here.
+            const newest = Math.max(...events.map((e) => Date.parse(e.clientTime) || 0));
+            const hasPayment = events.some(e => e.type === 'PAYMENT_COLLECTED');
+            if (!hasPayment && (ORDER_TERMINAL_STATUSES.has(order.status) || now - newest > EMPTY_ORDER_GRACE_MS)) {
+              toConfirm.push(...events.map((e) => e.id));
+            }
             continue;
           }
         }
       } else {
-        const itemEvents = events.filter((e) => e.type === 'ITEM_ADDED');
+        let itemEvents = events.filter((e) => e.type === 'ITEM_ADDED');
+
+        // The order has a server id but its ORDER_CREATED is still pending:
+        // a create reached the server and its answer never reached us (it
+        // timed out, or the page died mid-request), and the id arrived some
+        // other way, usually the live-orders pull matching the order number.
+        // That create already carried the lines recorded when it went out.
+        // Shipping them again as ADD_ITEMS put every item on the ticket twice,
+        // which is what an offline punch followed by a slow reconnect did.
+        // They are confirmed here; only lines added after that create still
+        // ship. With no marker there is no way to tell, and a missing line is
+        // safer than a doubled one, so everything pending counts as carried.
+        if (events.some((e) => e.type === 'ORDER_CREATED')) {
+          const sent = createMarkers.get(aggregateId);
+          const wasCarried = (e: PosEvent) => !sent || sent.has(e.payload?.lineId);
+          const carried = itemEvents.filter(wasCarried);
+          if (carried.length) {
+            toConfirm.push(...carried.map((e) => e.id));
+            itemEvents = itemEvents.filter((e) => !wasCarried(e));
+          }
+          if (createMarkers.has(aggregateId)) markersToClear.push(aggregateId);
+        }
         const statusEvents = events.filter((e) =>
           ['ORDER_MARKED_READY', 'ORDER_SERVED', 'ORDER_CANCELLED', 'ORDER_VOIDED', 'ORDER_WALKED_OUT'].includes(e.type),
         );
@@ -324,15 +459,34 @@ async function deriveTaskChains(): Promise<Map<string, OutboxTask[]>> {
         if (latestStatus) {
           chain.push({ kind: 'UPDATE_STATUS', aggregateId, status: statusForEvent(latestStatus), eventIds: [latestStatus.id], lane: laneOf([latestStatus]) });
         }
+        // Waiter assignment had a command (commands.assignWaiter) and a reducer
+        // case, but NO task here — so it fell through to the "local-only"
+        // leftover branch below and was marked CONFIRMED without ever being
+        // transmitted. The floor plan's own sheet worked around that with a raw
+        // PUT, which is why nothing had noticed; but that raw call only works
+        // on an order the server already has, and fails outright offline.
+        const waiterEvents = events.filter((e) => e.type === 'WAITER_ASSIGNED');
+        const latestWaiter = collapse(waiterEvents);
+        if (latestWaiter) {
+          chain.push({
+            kind: 'ASSIGN_WAITER', aggregateId,
+            waiter: {
+              waiterId: latestWaiter.payload?.waiterId ?? null,
+              waiterName: latestWaiter.payload?.waiterName ?? null,
+            },
+            eventIds: [latestWaiter.id], lane: laneOf([latestWaiter]),
+          });
+        }
+
         const latestPayment = collapse(paymentEvents);
         if (latestPayment) {
           chain.push({ kind: 'COLLECT_PAYMENT', aggregateId, eventIds: [latestPayment.id], lane: laneOf([latestPayment]) });
         }
 
         // Event types with a command but no server task yet — local-only.
-        const handled = new Set([...itemEvents, ...statusEvents, ...paymentEvents, ...billEvents].map((e) => e.id));
+        const handled = new Set([...itemEvents, ...statusEvents, ...paymentEvents, ...billEvents, ...waiterEvents].map((e) => e.id));
         const leftover = events.filter((e) => !handled.has(e.id));
-        if (leftover.length) markConfirmed(leftover.map((e) => e.id));
+        if (leftover.length) toConfirm.push(...leftover.map((e) => e.id));
       }
     }
 
@@ -351,20 +505,79 @@ async function deriveTaskChains(): Promise<Map<string, OutboxTask[]>> {
         `[outbox] ${events.length} pending event(s) for ${aggType} ${aggregateId} produced no task — confirming as local-only`,
         events.map((e) => e.type),
       );
-      markConfirmed(events.map((e) => e.id));
+      toConfirm.push(...events.map((e) => e.id));
     }
   }
+
+  // Flush the derivation's own state writes before handing back the chains,
+  // so the next cycle can never re-derive an event this one already retired.
+  if (toSupersede.length) await markSuperseded(toSupersede);
+  if (toConfirm.length) await markConfirmed(toConfirm);
+  if (markersToClear.length) await edb.meta.bulkDelete(markersToClear.map(createMarkerKey));
 
   return chains;
 }
 
+// ─── Creates whose answer never arrived ───────────────────────────────────
+//
+// Before each create goes out, the line ids its body was built from are
+// written to meta. A definite failure removes the marker again; a timeout, or the
+// page dying mid-request, leaves it standing, because the server may have
+// created the order. An earlier standing marker is never overwritten: the
+// server keys creates on the order id, so if one got through, the FIRST one to
+// get through is the order it has, and a retry only replays that answer.
+
+const CREATE_MARKER_PREFIX = 'createAttempt:';
+const createMarkerKey = (aggregateId: string) => `${CREATE_MARKER_PREFIX}${aggregateId}`;
+
+async function loadCreateMarkers(): Promise<Map<string, Set<string>>> {
+  const rows = await edb.meta.where('key').startsWith(CREATE_MARKER_PREFIX).toArray();
+  return new Map(rows.map((r) => [r.key.slice(CREATE_MARKER_PREFIX.length), new Set<string>(r.value)]));
+}
+
+// Every line on the order when the body was built, voided ones included: a
+// line voided before the create never needs shipping on its own either.
+function linesOf(order: any): string[] {
+  return (order?.items ?? []).map((it: any) => it.lineId).filter(Boolean);
+}
+
+async function beginCreateAttempt(task: OutboxTask): Promise<void> {
+  if (task.kind !== 'CREATE_ORDER') return;
+  const key = createMarkerKey(task.aggregateId);
+  if (await edb.meta.get(key)) {
+    task.ownsCreateMarker = false;
+    return;
+  }
+  await edb.meta.put({ key, value: task.bodyLineIds ?? [] });
+  task.ownsCreateMarker = true;
+}
+
+// The server certainly did not create the order on this attempt.
+async function abandonCreateAttempt(task: OutboxTask): Promise<void> {
+  if (task.kind !== 'CREATE_ORDER' || !task.ownsCreateMarker) return;
+  task.ownsCreateMarker = false;
+  await edb.meta.delete(createMarkerKey(task.aggregateId));
+}
+
+async function settleCreateAttempt(task: OutboxTask, err: unknown): Promise<void> {
+  if (!(err instanceof TaskError && err.timedOut)) await abandonCreateAttempt(task);
+}
+
+// The server's order statuses are PENDING, IN_KITCHEN, READY, COMPLETED and
+// CANCELLED. SERVED, VOIDED and WALKED_OUT are this terminal's own finer
+// states; sent verbatim they were rejected by the database, reported as a
+// server error, and retried forever, so "Served", whole-order voids and
+// walk-outs never reached the server and the stuck change blocked closing
+// the shift. Served food is still READY until paid; a void or a walk-out is
+// a cancellation. (The server translates these too, for terminals that
+// already have the old values queued.)
 function statusForEvent(e: PosEvent): string {
   switch (e.type) {
     case 'ORDER_MARKED_READY': return 'READY';
-    case 'ORDER_SERVED': return 'SERVED';
+    case 'ORDER_SERVED': return 'READY';
     case 'ORDER_CANCELLED': return 'CANCELLED';
-    case 'ORDER_VOIDED': return 'VOIDED';
-    case 'ORDER_WALKED_OUT': return 'WALKED_OUT';
+    case 'ORDER_VOIDED': return 'CANCELLED';
+    case 'ORDER_WALKED_OUT': return 'CANCELLED';
     default: return 'PENDING';
   }
 }
@@ -391,7 +604,7 @@ function createOrderBody(order: any) {
     cashierId: session.userId,
     orderNumber: order.orderNumber,
     clientId: order.id,
-    shiftId: order.shiftId || null,
+    shiftId: resolveShiftId(order.shiftId) || null,
     items: order.items.filter((it: any) => !it.voided).map((it: any) => ({
       itemId: it.itemId,
       quantity: it.qty,
@@ -452,9 +665,8 @@ interface BatchOp {
 // state where a line item genuinely no longer matters to anyone.
 const ORDER_TERMINAL_STATUSES = new Set(['COMPLETED', 'CANCELLED', 'VOIDED', 'WALKED_OUT']);
 
-// null = confirm task.eventIds as local-only, nothing to ship (safe: either
-// the aggregate is gone entirely, or the order has reached a terminal state
-// so a stale item genuinely doesn't matter any more).
+// null = no item remains to ship on a terminal order. A missing aggregate
+// returns undefined, never null: losing a projection is not an acknowledgement.
 // undefined = do NOT touch task.eventIds — leave them exactly as they are so
 // the next cycle tries again. Used when addItemsBody comes back empty for a
 // still-open order: that's either a legitimate remove/void racing this
@@ -471,10 +683,11 @@ async function buildOp(task: OutboxTask): Promise<BatchOp | null | undefined> {
 
   switch (task.kind) {
     case 'CREATE_ORDER':
-      if (!order) return null;
+      if (!order) return undefined;
+      task.bodyLineIds = linesOf(order);
       return { opId, kind: task.kind, aggregateId: task.aggregateId, targetId: task.aggregateId, idempotencyKey: task.aggregateId, body: createOrderBody(order) };
     case 'ADD_ITEMS': {
-      if (!order) return null;
+      if (!order) return undefined;
       const body = await addItemsBody(task, order);
       if (!body.items.length) {
         if (ORDER_TERMINAL_STATUSES.has(order.status)) return null;
@@ -484,14 +697,23 @@ async function buildOp(task: OutboxTask): Promise<BatchOp | null | undefined> {
       return { opId, kind: task.kind, aggregateId: task.aggregateId, targetId: order.serverId ?? null, idempotencyKey: `additems:${opId}`, body };
     }
     case 'UPDATE_STATUS':
-      if (!order) return null;
-      return { opId, kind: task.kind, aggregateId: task.aggregateId, targetId: order.serverId ?? null, body: { status: task.status } };
+      if (!order) return undefined;
+      // Keyed like the others: a status change runs applyOrderStatusSideEffects
+      // server-side (stock deduction on IN_KITCHEN, among others), so a re-sent
+      // op is not harmlessly repeatable.
+      return { opId, kind: task.kind, aggregateId: task.aggregateId, targetId: order.serverId ?? null, idempotencyKey: `status:${opId}`, body: { status: task.status } };
     case 'COLLECT_PAYMENT':
-      if (!order) return null;
+      if (!order) return undefined;
       return { opId, kind: task.kind, aggregateId: task.aggregateId, targetId: order.serverId ?? null, idempotencyKey: `pay:${opId}`, body: collectPaymentBody(order) };
     case 'REQUEST_BILL':
-      if (!order) return null;
-      return { opId, kind: task.kind, aggregateId: task.aggregateId, targetId: order.serverId ?? null, body: { billRequestedAt: task.billRequestedAt ?? null } };
+      if (!order) return undefined;
+      return { opId, kind: task.kind, aggregateId: task.aggregateId, targetId: order.serverId ?? null, idempotencyKey: `bill:${opId}`, body: { billRequestedAt: task.billRequestedAt ?? null } };
+    case 'ASSIGN_WAITER':
+      if (!order) return undefined;
+      // No idempotency key: assignOrder just sets three columns, so replaying it
+      // lands on the same state. A key would only pin the FIRST assignment's
+      // response, which is wrong for a field a manager can legitimately change.
+      return { opId, kind: task.kind, aggregateId: task.aggregateId, targetId: order.serverId ?? null, body: task.waiter ?? {} };
     case 'UPDATE_TABLE_STATUS':
       return { opId, kind: task.kind, aggregateId: task.aggregateId, targetId: task.aggregateId, body: { status: task.status } };
     case 'CLEAN_TABLE':
@@ -510,9 +732,21 @@ async function runTaskViaRest(task: OutboxTask): Promise<boolean> {
   const order = orders[task.aggregateId];
 
   if (task.kind === 'CREATE_ORDER') {
-    if (!order) return true;
-    const res = await fetchWithTimeout(`${API_URL}/api/orders`, { method: 'POST', headers: authHeaders(task.aggregateId), body: JSON.stringify(createOrderBody(order)) });
-    if (!res.ok) throw classifyHttpError(res.status);
+    if (!order) return false;
+    const body = JSON.stringify(createOrderBody(order));
+    task.bodyLineIds = linesOf(order);
+    await beginCreateAttempt(task);
+    let res: Response;
+    try {
+      res = await fetchWithTimeout(`${API_URL}/api/orders`, { method: 'POST', headers: authHeaders(task.aggregateId), body });
+    } catch (err) {
+      await settleCreateAttempt(task, err);
+      throw err;
+    }
+    if (!res.ok) {
+      await abandonCreateAttempt(task);
+      throw classifyHttpError(res.status);
+    }
     const created = await res.json();
     reconcileServerId(task.aggregateId, created.id);
     return true;
@@ -529,6 +763,13 @@ async function runTaskViaRest(task: OutboxTask): Promise<boolean> {
   }
 
   if (!order?.serverId) throw new TaskError('No serverId yet', false);
+  if (task.kind === 'ASSIGN_WAITER') {
+    const res = await fetchWithTimeout(`${API_URL}/api/orders/${order.serverId}/assign`, {
+      method: 'PUT', headers: authHeaders(), body: JSON.stringify(task.waiter ?? {}),
+    });
+    if (!res.ok) throw classifyHttpError(res.status);
+    return true;
+  }
   if (task.kind === 'ADD_ITEMS') {
     const body = await addItemsBody(task, order);
     if (!body.items.length) {
@@ -540,10 +781,18 @@ async function runTaskViaRest(task: OutboxTask): Promise<boolean> {
     if (!res.ok) throw classifyHttpError(res.status);
     return true;
   }
-  const body = task.kind === 'COLLECT_PAYMENT' ? collectPaymentBody(order)
-    : task.kind === 'REQUEST_BILL' ? { billRequestedAt: task.billRequestedAt ?? null }
-    : { status: task.status };
-  const res = await fetchWithTimeout(`${API_URL}/api/orders/${order.serverId}`, { method: 'PUT', headers: authHeaders(), body: JSON.stringify(body) });
+  // The batch path has always sent an idempotency key for these; the REST
+  // fallback sent none, so the one path most likely to be retried (the batch
+  // endpoint is unavailable — i.e. something is already wrong) was the one with
+  // no protection against a payment being applied twice.
+  const opId = task.eventIds.join(',');
+  const { body, idempotencyKey } =
+    task.kind === 'COLLECT_PAYMENT' ? { body: collectPaymentBody(order), idempotencyKey: `pay:${opId}` }
+    : task.kind === 'REQUEST_BILL' ? { body: { billRequestedAt: task.billRequestedAt ?? null }, idempotencyKey: `bill:${opId}` }
+    : { body: { status: task.status }, idempotencyKey: `status:${opId}` };
+  const res = await fetchWithTimeout(`${API_URL}/api/orders/${order.serverId}`, {
+    method: 'PUT', headers: authHeaders(idempotencyKey), body: JSON.stringify(body),
+  });
   if (!res.ok) throw classifyHttpError(res.status);
   return true;
 }
@@ -570,10 +819,25 @@ async function markConfirmed(eventIds: string | string[]): Promise<void> {
 // and must go back to QUEUED here, not be confirmed alongside the create,
 // so the next cycle ships them for real once hasServerId is set.
 async function confirmShippedEvents(task: OutboxTask): Promise<void> {
-  const toConfirm = task.kind === 'CREATE_ORDER' && task.bodyEventIds ? task.bodyEventIds : task.eventIds;
+  let toConfirm = task.kind === 'CREATE_ORDER' && task.bodyEventIds ? task.bodyEventIds : task.eventIds;
+  if (task.kind === 'CREATE_ORDER') {
+    // A success here can be the server replaying an EARLIER attempt's create
+    // (same idempotency key) that timed out on our side. That order holds
+    // only the lines that attempt carried; anything added since must still
+    // ship as ADD_ITEMS, so it goes back to the queue with the rest.
+    const key = createMarkerKey(task.aggregateId);
+    const marker = await edb.meta.get(key);
+    if (marker) {
+      const sent = new Set<string>(marker.value);
+      const events = (await edb.events.bulkGet(toConfirm)).filter(Boolean) as PosEvent[];
+      toConfirm = events.filter((e) => e.type !== 'ITEM_ADDED' || sent.has(e.payload?.lineId)).map((e) => e.id);
+      await edb.meta.delete(key);
+    }
+  }
   await markConfirmed(toConfirm);
   if (toConfirm !== task.eventIds) {
-    const leftover = task.eventIds.filter((id) => !toConfirm.includes(id));
+    const confirmed = new Set(toConfirm);
+    const leftover = task.eventIds.filter((id) => !confirmed.has(id));
     if (leftover.length) await edb.events.where('id').anyOf(leftover).modify({ syncState: 'QUEUED' });
   }
 }
@@ -610,16 +874,14 @@ async function reportDeadLetter(e: PosEvent, attempts: number): Promise<void> {
   }
 }
 
-let authExpiredToastShownAt = 0;
 // Event ids already warned about by runWatchdog's stuck-payment check —
 // per-event, not time-windowed, since the same event stays non-terminal
 // across many 60s watchdog ticks and should only ever surface once.
 const stalePaymentWarned = new Set<string>();
+// The session lapsed: ask for the PIN in place (lib/session-guard.ts). The
+// events stay queued and go on the next cycle after the token is renewed.
 function notifyAuthExpiredOnce() {
-  const now = Date.now();
-  if (now - authExpiredToastShownAt < 10 * 60 * 1000) return;
-  authExpiredToastShownAt = now;
-  toast.warning('Your session has expired — sign out and back in to sync pending changes.', { duration: 8000 });
+  markSessionExpired();
 }
 
 // A poisoned event only ever showed up as a quiet dot in the top bar
@@ -677,8 +939,12 @@ async function cascadePoisonAggregate(aggregateId: string, reason: string): Prom
 }
 
 function reflectOrderSyncState(eventIds: string[], state: 'SYNCED' | 'PENDING' | 'DEGRADED' | 'POISONED'): void {
-  const orders = useViews.getState().orders;
   edb.events.bulkGet(eventIds).then((events) => {
+    // Read the store AFTER the await, not before it. The previous version
+    // captured `orders` up front and then spread those stale rows back over
+    // the store once the bulkGet resolved — quietly reverting any change an
+    // event applied to those same orders while this was in flight.
+    const orders = useViews.getState().orders;
     const patch: Record<string, any> = {};
     for (const e of events) {
       if (!e || e.aggregateType !== 'ORDER') continue;
@@ -686,7 +952,7 @@ function reflectOrderSyncState(eventIds: string[], state: 'SYNCED' | 'PENDING' |
       if (o && o.syncState !== 'SYNCED') patch[e.aggregateId] = { ...o, syncState: state };
     }
     if (Object.keys(patch).length) {
-      useViews.getState()._setSnapshot({ orders: { ...useViews.getState().orders, ...patch } });
+      useViews.getState()._setSnapshot({ orders: { ...orders, ...patch } });
     }
   }).catch(() => {});
 }
@@ -704,7 +970,10 @@ function tripCircuit(): void {
 
 async function probeHealth(): Promise<void> {
   try {
-    const res = await fetchWithTimeout(`${API_URL}/health`, { method: 'HEAD' }, 2000);
+    // 5s, not 2s: /health runs a real database query, and a Neon cold start
+    // alone can take longer than 2s. Too tight a budget and every probe fails
+    // against an API that is up, so the breaker never closes on its own.
+    const res = await fetchWithTimeout(`${API_URL}/health`, { method: 'HEAD' }, PROBE_TIMEOUT_MS);
     if (res.ok) {
       consecutiveProbeSuccesses++;
       if (consecutiveProbeSuccesses >= CIRCUIT_CLOSE_THRESHOLD) {
@@ -739,10 +1008,27 @@ function noteFailure(te: TaskError): void {
 // CRITICAL tasks ship one per request, immediately, with a short retry
 // schedule of their own — a payment must not wait behind anything.
 async function runCriticalTask(task: OutboxTask): Promise<void> {
+  try {
+    await runCriticalTaskInner(task);
+  } finally {
+    criticalTimeoutOverrideMs = null;
+  }
+}
+
+async function runCriticalTaskInner(task: OutboxTask): Promise<void> {
   for (let attempt = 0; ; attempt++) {
     if (circuitOpen) return;
     await markInflight(task.eventIds);
     try {
+      // A payment gets a longer budget than the shared 8s. Completing an order
+      // runs the whole side-effect bundle server-side (stock, loyalty, deals,
+      // webhooks) on top of whatever the database is doing, and a Neon cold
+      // start alone can eat most of 8s — so the request that matters most was
+      // the one most likely to be cut off and retried. Retrying is safe (it's
+      // idempotency-keyed), but each timeout still costs the cashier a red sync
+      // indicator and a "still trying to sync" toast for a payment that was
+      // about to succeed.
+      criticalTimeoutOverrideMs = Math.max(syncCfg().requestTimeoutMs, CRITICAL_REQUEST_TIMEOUT_MS);
       if (batchEndpointAvailable) {
         const op = await buildOp(task);
         if (op === undefined) return; // leave queued — see buildOp's comment
@@ -772,17 +1058,23 @@ async function runCriticalTask(task: OutboxTask): Promise<void> {
 async function shipOps(ops: BatchOp[], tasks: OutboxTask[]): Promise<void> {
   const byOpId = new Map(tasks.map((t) => [t.eventIds.join(','), t]));
   for (const t of tasks) await markInflight(t.eventIds);
+  for (const t of tasks) await beginCreateAttempt(t);
   const t0 = performance.now();
   let res: Response;
   try {
     res = await fetchWithTimeout(`${API_URL}/api/pos/events/batch`, {
       method: 'POST',
       headers: authHeaders(),
-      body: JSON.stringify({ terminalId: getPosSession()?.userId, ops }),
+      // The TERMINAL's id, not the signed-in user's — `getPosSession().userId`
+      // was being sent here, so every batch was attributed to a person rather
+      // than to the tablet that produced it, and server-side per-terminal
+      // diagnostics were meaningless.
+      body: JSON.stringify({ terminalId: await getTerminalId(), ops }),
     });
   } catch (err) {
     // network/timeout — every task in the batch degrades and retries
     const te = err instanceof TaskError ? err : new TaskError((err as Error)?.message ?? 'Batch request failed', false);
+    for (const t of tasks) await settleCreateAttempt(t, te);
     for (const t of tasks) await markFailed(t.eventIds, te);
     noteFailure(te);
     throw te;
@@ -792,11 +1084,13 @@ async function shipOps(ops: BatchOp[], tasks: OutboxTask[]): Promise<void> {
   if (res.status === 404) {
     batchEndpointAvailable = false;
     console.warn('[outbox] /api/pos/events/batch not available — falling back to REST');
+    for (const t of tasks) await abandonCreateAttempt(t);
     for (const t of tasks) await edb.events.where('id').anyOf(t.eventIds).modify({ syncState: 'QUEUED' });
     return;
   }
   if (!res.ok) {
     const te = classifyHttpError(res.status);
+    for (const t of tasks) await abandonCreateAttempt(t);
     for (const t of tasks) await markFailed(t.eventIds, te);
     noteFailure(te);
     throw te;
@@ -819,8 +1113,10 @@ async function shipOps(ops: BatchOp[], tasks: OutboxTask[]): Promise<void> {
     } else if (r.status === 424) {
       // "skipped — earlier op failed" — put it back to QUEUED for next cycle.
       failedAggs.add(task.aggregateId);
+      await abandonCreateAttempt(task);
       await edb.events.where('id').anyOf(task.eventIds).modify({ syncState: 'QUEUED' });
     } else {
+      await abandonCreateAttempt(task);
       const te = new TaskError(r.error ?? `HTTP ${r.status}`, !!r.permanent, {
         authExpired: r.status === 401,
         graceRetries: r.status === 409 ? 1 : 0,
@@ -837,10 +1133,24 @@ async function shipOps(ops: BatchOp[], tasks: OutboxTask[]): Promise<void> {
 // ─── Drain ───────────────────────────────────────────────────────────────
 
 async function drain(): Promise<void> {
-  if (draining || circuitOpen) return;
+  if (draining || circuitOpen || !useViews.getState().isReady) return;
+  // No API address configured: there is nowhere correct to send these. Leaving
+  // them QUEUED (and letting the sync indicator show "stuck") is the only safe
+  // behaviour — shipping at a guessed address is what poisoned real orders.
+  if (!isApiConfigured()) {
+    if (!configWarned) {
+      configWarned = true;
+      console.error(`[outbox] ${API_NOT_CONFIGURED}`);
+    }
+    return;
+  }
   if (typeof navigator !== 'undefined' && !navigator.onLine) return;
   draining = true;
   try {
+    await registerPendingShiftOpen();
+    await replaySavedBreaks();
+    await replayCashMovements();
+    await replayKitchenReady();
     const chains = await deriveTaskChains();
     if (chains.size === 0) return;
 
@@ -914,10 +1224,14 @@ async function drain(): Promise<void> {
     }
   } finally {
     draining = false;
+    // Spec Part 6 — if a shift was closed with events still queued and the
+    // queue is now empty, tell the server to finalise it (PENDING_SYNC → CLOSED).
+    // In `finally` because the commonest case is exactly the one that took
+    // the early `return` above: nothing left to ship. Sitting after the block,
+    // it never ran then, so a shift closed offline with its orders already
+    // synced never had its close replayed and stayed OPEN on the server.
+    await finalisePendingSyncShiftIfDrained().catch(() => {});
   }
-  // Spec Part 6 — if a shift was closed with events still queued and the
-  // queue is now empty, tell the server to finalise it (PENDING_SYNC → CLOSED).
-  await finalisePendingSyncShiftIfDrained().catch(() => {});
 }
 
 function bundleLane(tasks: OutboxTask[]): SyncLane {
@@ -952,14 +1266,9 @@ async function shipBundleViaRest(tasks: OutboxTask[]): Promise<void> {
 async function runWatchdog(): Promise<void> {
   const now = Date.now();
 
-  // 24h max lifetime → ABANDONED + dead-letter.
+  // An outage (or a device-clock jump) is not permission to abandon sales.
+  // Keep transient failures durable and retryable until acknowledged.
   const nonTerminal = await edb.events.where('syncState').anyOf(NON_TERMINAL_STATES).toArray();
-  const maxLifetimeMs = syncCfg().maxLifetimeMs;
-  const stale = nonTerminal.filter((e) => now - new Date(e.clientTime).getTime() > maxLifetimeMs);
-  if (stale.length) {
-    console.error(`[outbox] watchdog: ${stale.length} event(s) exceeded 24h — ABANDONED`);
-    await markAbandoned(stale);
-  }
 
   // A request that somehow never settled — INFLIGHT far longer than the 8s
   // timeout allows. Requeue so it retries instead of hanging forever.
@@ -972,24 +1281,29 @@ async function runWatchdog(): Promise<void> {
     kickOutbox('immediate');
   }
 
-  // A payment that's still non-terminal 90s after being collected is worth
-  // flagging even before it's formally POISONED — markFailed's toast only
-  // fires on a hard, permanent rejection, but a payment can just as easily
-  // sit DEGRADED indefinitely (a transient error keeps re-queueing it with
-  // no error ever bad enough to poison outright), and the "PKR 0 at close
-  // shift, hours later" report traces back to exactly this: the cashier's
-  // screen said paid, nothing ever told them the server disagreed.
-  const stuckPayments = nonTerminal.filter(
-    (e) => e.type === 'PAYMENT_COLLECTED' && !stalePaymentWarned.has(e.id)
-      && now - new Date(e.clientTime).getTime() > 90_000,
-  );
-  for (const e of stuckPayments) {
-    stalePaymentWarned.add(e.id);
-    const order = useViews.getState().orders[e.aggregateId];
-    const label = order ? `${order.orderNumber}${order.tableLabel ? ` (Table ${order.tableLabel})` : ''}` : 'an order';
-    toast.warning(`Payment for ${label} is still trying to sync — the server hasn't confirmed it yet.`, {
+  // A payment the server hasn't confirmed long after it was taken. This used
+  // to toast each one after 90 seconds, offline or not: mid-service, over the
+  // screen, telling staff to check "Sync & Data" for something that was
+  // almost always just a slow or missing connection and fixed itself. The
+  // payment is safe on the terminal either way, Close Shift counts it and
+  // says it's still sending, and a payment the server actually REJECTS has
+  // its own error (notifyPaymentPoisoned). What's left worth interrupting
+  // for: the server is reachable, yet a payment has still not gone through
+  // after 10 minutes. One message for all of them, in plain words, once.
+  const STUCK_PAYMENT_MS = 10 * 60 * 1000;
+  const reachable = !circuitOpen && navigator.onLine !== false;
+  const stuckPayments = reachable
+    ? nonTerminal.filter(
+        (e) => e.type === 'PAYMENT_COLLECTED' && !stalePaymentWarned.has(e.id)
+          && now - new Date(e.clientTime).getTime() > STUCK_PAYMENT_MS,
+      )
+    : [];
+  if (stuckPayments.length) {
+    for (const e of stuckPayments) stalePaymentWarned.add(e.id);
+    const n = stuckPayments.length;
+    toast.warning(`${n} payment${n === 1 ? '' : 's'} not sent to the server yet`, {
       duration: 12000,
-      description: 'It will keep retrying automatically. Check Settings → Sync & Data if this order is still open at close-shift.',
+      description: `${n === 1 ? 'It is' : 'They are'} saved on this device. Keep working, and let a manager know if this keeps showing.`,
     });
   }
 }
@@ -1122,7 +1436,7 @@ export function startOutbox(): () => void {
 
 export async function hasUnsyncedEvents(): Promise<boolean> {
   const count = await edb.events.where('syncState').anyOf(NON_TERMINAL_STATES).count();
-  return count > 0;
+  return count > 0 || pendingShiftOpens().length > 0 || pendingShiftCloses().length > 0 || (await savedBreaks()).some(e => e.state !== 'confirmed') || (await cashMovements()).some(e => e.state !== 'confirmed') || (await kitchenReadyOperations()).some(e => e.state !== 'confirmed');
 }
 
 export interface UnsyncedSummary {
@@ -1137,9 +1451,17 @@ export interface UnsyncedSummary {
   circuitOpen: boolean;
   stalled: boolean;
   avgRttMs: number | null;
+  /** No API address on this terminal — nothing can sync until one is set. */
+  apiUnconfigured: boolean;
 }
 
 export async function getUnsyncedSummary(): Promise<UnsyncedSummary> {
+  const breaks = await savedBreaks();
+  const shiftOperations = pendingShiftCloses().length + pendingShiftOpens().length;
+  const cash = await cashMovements();
+  const pendingCash = cash.filter(e => e.state === 'pending').length;
+  const rejectedCash = cash.filter(e => e.state === 'rejected').length;
+  const kitchen = await kitchenReadyOperations();
   const pending = await edb.events.where('syncState').anyOf(NON_TERMINAL_STATES).toArray();
   const [poisoned, abandoned, superseded] = await Promise.all([
     edb.events.where('syncState').equals('POISONED').count(),
@@ -1154,14 +1476,34 @@ export async function getUnsyncedSummary(): Promise<UnsyncedSummary> {
   const avg = rttSamples.length ? Math.round(rttSamples.reduce((s, n) => s + n, 0) / rttSamples.length) : null;
 
   return {
-    count: pending.length,
-    poisoned, abandoned, superseded, confirmedToday,
+    count: pending.length + pendingCash + kitchen.filter(e => e.state === 'pending').length + breaks.filter(e => e.state === 'pending').length + shiftOperations,
+    poisoned: poisoned + rejectedCash + kitchen.filter(e => e.state === 'rejected').length + breaks.filter(e => e.state === 'rejected').length, abandoned, superseded, confirmedToday,
     oldestAt: pending[0]?.clientTime ?? null,
     authExpiredCount,
-    blockedOnAuthOnly: pending.length > 0 && authExpiredCount === pending.length,
+    blockedOnAuthOnly: pending.length > 0 && authExpiredCount === pending.length && pendingCash === 0 && shiftOperations === 0 && !breaks.some(e => e.state !== 'confirmed'),
     circuitOpen,
     stalled: pending.length > 0 && Date.now() - lastProgressAt > STALL_RESTART_AFTER_MS,
     avgRttMs: avg,
+    apiUnconfigured: !isApiConfigured(),
+  };
+}
+
+/** Never report a shift as synced merely because failed events left the retry queue. */
+export async function getShiftSyncStatus(shiftId: string) {
+  const cash = [...await cashMovements(shiftId), ...await savedBreaks(shiftId)].filter(e => e.state !== 'confirmed');
+  const events = await edb.events.where('syncState')
+    .anyOf([...NON_TERMINAL_STATES, 'POISONED', 'ABANDONED'])
+    .and(e => resolveShiftId(e.shiftId) === resolveShiftId(shiftId)).toArray();
+  const pending = events.filter(e => NON_TERMINAL_STATES.includes(e.syncState)).length;
+  return {
+    pending: pending + cash.filter(e => e.state === 'pending').length,
+    rejected: events.length - pending + cash.filter(e => e.state === 'rejected').length,
+    total: events.length + cash.length,
+    payments: events.filter(e => e.type === 'PAYMENT_COLLECTED').map(e => ({
+      orderId: e.aggregateId,
+      rejected: e.syncState === 'POISONED' || e.syncState === 'ABANDONED',
+      error: e.lastError,
+    })),
   };
 }
 
@@ -1173,6 +1515,15 @@ export async function getSyncDiagnostics() {
   const attention = all
     .filter((e) => e.syncState === 'POISONED' || e.syncState === 'ABANDONED')
     .map((e) => ({ id: e.id, type: e.type, aggregateId: e.aggregateId, state: e.syncState, attempts: e.attempts, lastError: e.lastError, at: e.lastAttemptAt }));
+  // `attention` above only ever covers POISONED/ABANDONED — a report of "1
+  // item permanently stuck, never rejected, never in the needs-attention
+  // list" had nothing to actually look at in an exported diagnostics file:
+  // an event that keeps failing but never escalates past QUEUED/DEGRADED is
+  // invisible here too, for the exact same reason it's invisible on screen.
+  // Every non-confirmed event, regardless of state, so that case is visible.
+  const unconfirmed = all
+    .filter((e) => e.syncState !== 'CONFIRMED')
+    .map((e) => ({ id: e.id, type: e.type, aggregateId: e.aggregateId, state: e.syncState, attempts: e.attempts, lastError: e.lastError, clientTime: e.clientTime, lastAttemptAt: e.lastAttemptAt }));
   return {
     byState,
     circuitOpen,
@@ -1180,14 +1531,78 @@ export async function getSyncDiagnostics() {
     avgRttMs: rttSamples.length ? Math.round(rttSamples.reduce((s, n) => s + n, 0) / rttSamples.length) : null,
     lastProgressAt: new Date(lastProgressAt).toISOString(),
     attention,
+    unconfirmed,
+    cash: (await cashMovements()).filter(e => e.state !== 'confirmed'),
+    kitchen: (await kitchenReadyOperations()).filter(e => e.state !== 'confirmed'),
+    breaks: (await savedBreaks()).filter(e => e.state !== 'confirmed'),
+    shiftOpens: pendingShiftOpens(),
+    shiftCloses: pendingShiftCloses().map(p => ({ shiftId: p.shiftId, actorId: p.actorId })),
   };
+}
+
+/** Retry the original operation without deleting its payment or changing the bill. */
+export async function retryStuckEvent(eventId: string): Promise<void> {
+  const root = await edb.events.get(eventId);
+  if (!root || !['POISONED', 'ABANDONED'].includes(root.syncState)) return;
+  const session = getPosSession();
+  if (root.actorId !== session?.userId) throw new Error('Sign in as the staff member who saved this change to retry.');
+  // A failed create can poison its whole chain. Replay in dependency order,
+  // retaining ids/payloads so the server's idempotency checks still apply.
+  const related = await edb.events.where('aggregateId').equals(root.aggregateId)
+    .filter(e => e.actorId === root.actorId && ['POISONED', 'ABANDONED'].includes(e.syncState)).toArray();
+  await edb.transaction('rw', edb.events, async () => {
+    for (const e of related) await edb.events.update(e.id, { syncState: 'QUEUED', attempts: 0, lastAttemptAt: null, lastError: null });
+  });
+  reflectOrderSyncState(related.map(e => e.id), 'PENDING');
+  forceSyncNow();
 }
 
 /** Manual "Force Sync Now" from the Sync Status panel. */
 export function forceSyncNow(): void {
+  forcedDueAt = Date.now();
   consecutiveFailures = 0;
   circuitOpen = false;
   kickOutbox('immediate');
+}
+
+/**
+ * Send everything queued and wait for it, up to `timeoutMs`. Resolves with
+ * how many changes are still unsent (0 = all through).
+ *
+ * For steps that ask the server a question about work this terminal may not
+ * have sent yet. Closing a shift asked "is anything still open?" before
+ * shipping the queue, so an order paid a few seconds earlier came back as
+ * unpaid and blocked the close.
+ */
+export async function flushOutbox(timeoutMs = 8000): Promise<number> {
+  forceSyncNow();
+  const deadline = Date.now() + timeoutMs;
+  // Stop as soon as nothing is moving: with the API down every send fails
+  // fast, and waiting out the full timeout just parks the cashier on a
+  // spinner. The caller's own sync step deals with what's left.
+  const STALL_MS = 3000;
+  let lastLeft = Infinity;
+  let lastProgressAt = Date.now();
+  for (;;) {
+    const left = (await getUnsyncedSummary()).count;
+    if (left === 0 || Date.now() >= deadline || circuitOpen) return left;
+    if (left < lastLeft) { lastLeft = left; lastProgressAt = Date.now(); }
+    else if (Date.now() - lastProgressAt >= STALL_MS) return left;
+    await new Promise((r) => setTimeout(r, 400));
+  }
+}
+
+/**
+ * True when an order the server reports as still open is already settled on
+ * this terminal (paid, cancelled, voided): the server just hasn't received it.
+ */
+export function isSettledLocally(serverOrder: { id?: string; orderNumber?: string }): boolean {
+  const orders = useViews.getState().orders;
+  const local = Object.values(orders).find(
+    (o) => (serverOrder.id && (o.serverId === serverOrder.id || o.id === serverOrder.id)) ||
+      (serverOrder.orderNumber && o.orderNumber === serverOrder.orderNumber),
+  );
+  return !!local && ORDER_TERMINAL_STATUSES.has(local.status);
 }
 
 /**
@@ -1252,7 +1667,9 @@ export async function getSyncCategoryProgress(): Promise<SyncCategoryProgress> {
     else if (ORDER_TYPES.has(e.type)) orders++;
     else other++;
   }
-  return { payments, orders, other, total: pending.length };
+  const cash = [...await cashMovements(), ...await savedBreaks()].filter(e => e.state !== 'confirmed').length;
+  const kitchen = (await kitchenReadyOperations()).filter(e => e.state !== 'confirmed').length;
+  return { payments, orders, other: other + cash + kitchen, total: pending.length + cash + kitchen };
 }
 
 // Set by the POS when a shift is closed with events still queued. When the
@@ -1264,13 +1681,61 @@ const PENDING_SYNC_SHIFT_KEY = 'pos_pending_sync_shift';
 // has to be replayed before sync-complete can mean anything.
 const PENDING_SHIFT_CLOSE_KEY = 'pos_pending_shift_close';
 
-export function markShiftPendingSync(shiftId: string, unsentClosePayload?: unknown): void {
+interface PendingShiftClose { shiftId: string; payload?: unknown; actorId?: string }
+const CLOSE_QUEUE_KEY = 'pos_shift_close_queue';
+export function pendingShiftCloses(): PendingShiftClose[] {
   try {
-    localStorage.setItem(PENDING_SYNC_SHIFT_KEY, shiftId);
-    if (unsentClosePayload !== undefined) {
-      localStorage.setItem(PENDING_SHIFT_CLOSE_KEY, JSON.stringify(unsentClosePayload));
-    }
-  } catch { /* ignore */ }
+    const queue = localStorage.getItem(CLOSE_QUEUE_KEY);
+    if (queue) return JSON.parse(queue);
+    const shiftId = localStorage.getItem(PENDING_SYNC_SHIFT_KEY);
+    const raw = localStorage.getItem(PENDING_SHIFT_CLOSE_KEY);
+    return shiftId ? [{ shiftId, payload: raw ? JSON.parse(raw) : undefined }] : [];
+  } catch { return []; }
+}
+function saveShiftCloses(queue: PendingShiftClose[]) {
+  localStorage.setItem(CLOSE_QUEUE_KEY, JSON.stringify(queue));
+  if (queue.length) {
+    localStorage.setItem(PENDING_SYNC_SHIFT_KEY, queue[0].shiftId);
+    if (queue[0].payload !== undefined) localStorage.setItem(PENDING_SHIFT_CLOSE_KEY, JSON.stringify(queue[0].payload));
+    else localStorage.removeItem(PENDING_SHIFT_CLOSE_KEY);
+  } else {
+    localStorage.removeItem(PENDING_SYNC_SHIFT_KEY);
+    localStorage.removeItem(PENDING_SHIFT_CLOSE_KEY);
+  }
+}
+export function markShiftPendingSync(shiftId: string, unsentClosePayload?: unknown): void {
+  const queue = pendingShiftCloses();
+  const index = queue.findIndex(p => resolveShiftId(p.shiftId) === resolveShiftId(shiftId));
+  const entry = { ...(index < 0 ? {} : queue[index]), shiftId, actorId: getPosSession()?.userId,
+    ...(unsentClosePayload !== undefined ? { payload: unsentClosePayload } : {}) };
+  if (index < 0) queue.push(entry); else queue[index] = entry;
+  try { saveShiftCloses(queue); }
+  catch { throw new Error('Cannot save the shift close on this device. Keep the shift open and try again.'); }
+}
+
+async function closeAuthHeaders() {
+  const pending = pendingShiftCloses()[0];
+  if (!pending?.actorId || pending.actorId === getPosSession()?.userId) return authHeaders();
+  const { savedTokenFor } = await import('@/lib/offline-auth');
+  const token = savedTokenFor(pending.actorId);
+  if (!token) throw new Error('The cashier must sign in to finish syncing their shift.');
+  return { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` };
+}
+
+/**
+ * What the server says a shift's status is, or null if it couldn't be asked.
+ * A close whose answer was lost (the request timed out while the server was
+ * still working) did land; this is how the terminal finds out.
+ */
+export async function serverShiftStatus(shiftId: string, headers?: Record<string, string>): Promise<string | null> {
+  try {
+    const res = await fetchWithTimeout(`${API_URL}/api/shifts/${resolveShiftId(shiftId)}`, { headers: headers ?? authHeaders() });
+    if (!res.ok) return null;
+    const body = await res.json().catch(() => null);
+    return typeof body?.status === 'string' ? body.status : null;
+  } catch {
+    return null;
+  }
 }
 
 /** Replay a close POST that never landed. Returns false if it still hasn't. */
@@ -1282,26 +1747,197 @@ async function replayPendingShiftClose(shiftId: string): Promise<boolean> {
   try {
     const res = await fetchWithTimeout(`${API_URL}/api/shifts/${shiftId}/close`, {
       method: 'POST',
-      headers: authHeaders(),
+      headers: await closeAuthHeaders(),
       body: raw,
     });
     // 4xx here means the server already has it closed, or is refusing for a
     // reason replaying won't fix — either way stop retrying forever.
-    if (res.ok || (res.status >= 400 && res.status < 500)) {
-      try { localStorage.removeItem(PENDING_SHIFT_CLOSE_KEY); } catch { /* ignore */ }
+    // Refused: most often because the first attempt DID close it and only
+    // its answer was lost (the close takes seconds on a remote database, and
+    // the terminal gave up waiting), so the server no longer has it open and
+    // says 404. Treating that as "try again" retried forever and left the
+    // terminal on "Finishing sync · 0 changes". Ask what the shift is now.
+    let landed = res.ok;
+    if (!landed && res.status !== 401 && res.status !== 429 && res.status < 500) {
+      const status = await serverShiftStatus(shiftId, await closeAuthHeaders());
+      landed = status !== null && status !== 'OPEN';
+      if (!landed && status === 'OPEN' && !closeRefusedShown) {
+        // Still open and the server won't close it (e.g. an order it thinks
+        // is unpaid). Replaying won't change that; someone has to look.
+        closeRefusedShown = true;
+        const body = await res.json().catch(() => ({}));
+        const { toast } = await import('sonner');
+        toast.error(`The server has not accepted this shift's close: ${body?.error ?? `HTTP ${res.status}`}. Ask a manager to close it from the dashboard.`, { duration: 15000 });
+      }
+    }
+    if (landed) {
+      const queue = pendingShiftCloses();
+      if (queue[0]) { delete queue[0].payload; saveShiftCloses(queue); }
       return true;
     }
   } catch { /* still offline */ }
   return false;
 }
+let closeRefusedShown = false;
+
+// ─── Shifts opened offline (lib/offline-shift.ts) ─────────────────────────
+
+let shiftOpenErrorShown = false;
+
+/**
+ * Tell the server about a shift this terminal opened with no connection,
+ * under the id the terminal gave it. Runs at the start of every drain, before
+ * any order for that shift can be derived into a task.
+ */
+async function registerPendingShiftOpen(): Promise<void> {
+  const p = readPendingShiftOpen();
+  if (!p) return;
+  const closing = pendingShiftCloses()[0];
+  // Register, drain and close shifts chronologically. Otherwise a later offline
+  // shift could be joined to yesterday's still-open server shift.
+  if (closing && resolveShiftId(closing.shiftId) !== resolveShiftId(p.shiftId)) return;
+
+  // The shift belongs to whoever opened it. If someone else is signed in now,
+  // their token would register it under their name; use the opener's saved
+  // one, or wait until the opener is back.
+  const session = getPosSession();
+  let token: string | null = null;
+  if (session?.userId === p.userId) {
+    token = getToken();
+  } else {
+    const { savedTokenFor } = await import('@/lib/offline-auth');
+    token = savedTokenFor(p.userId);
+  }
+  if (!token) return;
+
+  let res: Response;
+  try {
+    res = await fetchWithTimeout(`${API_URL}/api/shifts/open`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+      body: JSON.stringify({
+        branchId: p.branchId,
+        openingFloat: p.openingFloat,
+        clientShiftId: p.shiftId,
+        openedAt: p.openedAt,
+      }),
+    });
+  } catch {
+    return; // still unreachable: next drain
+  }
+
+  if (res.ok) {
+    clearPendingShiftOpen();
+    toast.success('The shift you opened offline is now on the server.');
+    return;
+  }
+
+  if (res.status === 409) {
+    const body = await res.json().catch(() => ({}));
+    if (body?.idTaken) {
+      // Practically impossible (20 random characters), but if it happens the
+      // shift needs another name; orders reach it through the alias.
+      const { newOfflineShiftId, queueShiftOpen } = await import('@/lib/offline-shift');
+      const fresh = newOfflineShiftId();
+      recordShiftAlias(p.shiftId, fresh);
+      queueShiftOpen({ ...p, shiftId: fresh });
+      return;
+    }
+    if (body?.shiftId) {
+      await adoptServerShift(p.shiftId, body.shiftId);
+      clearPendingShiftOpen();
+      toast.info('A shift was already open for you on the server, so this terminal joined it.', { duration: 8000 });
+      return;
+    }
+  }
+
+  // Token being refreshed, rate limited, or the server struggling: try again.
+  if (res.status === 401 || res.status === 429 || res.status >= 500) return;
+
+  // Any other refusal won't fix itself. Say so once; the orders stay safe on
+  // this terminal rather than being sent against a shift the server rejected.
+  if (!shiftOpenErrorShown) {
+    shiftOpenErrorShown = true;
+    const body = await res.json().catch(() => ({}));
+    toast.error(`The shift opened offline couldn't be registered: ${body?.error ?? `HTTP ${res.status}`}. Its orders are kept on this terminal; ask a manager.`, { duration: 15000 });
+  }
+}
+
+/**
+ * The server already had a shift open for this cashier, so the one opened
+ * offline joins it: alias the id, and move everything on this terminal that
+ * holds the old one.
+ */
+async function adoptServerShift(localId: string, serverId: string): Promise<void> {
+  recordShiftAlias(localId, serverId);
+
+  const { getPosShift, setPosShift } = await import('@/lib/pos-session');
+  const current = getPosShift();
+  if (current?.shiftId === localId) {
+    // The joined shift's own opening time and float are the true ones: the
+    // home screen's elapsed timer and the drawer expectation run off them.
+    let openedAt = current.openedAt;
+    let openingFloat = current.openingFloat;
+    try {
+      const res = await fetchWithTimeout(`${API_URL}/api/shifts/${serverId}`, { headers: authHeaders() });
+      if (res.ok) {
+        const s = await res.json();
+        openedAt = s.openedAt ?? openedAt;
+        openingFloat = s.openingFloat ?? openingFloat;
+      }
+    } catch { /* keep this terminal's values */ }
+    setPosShift({ shiftId: serverId, openedAt, openingFloat });
+  }
+
+  const { useCartStore } = await import('@/lib/store');
+  const session = useCartStore.getState().session;
+  if (session.shiftId === localId) useCartStore.setState({ session: { ...session, shiftId: serverId } });
+
+  try {
+    const closes = pendingShiftCloses().map(p => p.shiftId === localId ? { ...p, shiftId: serverId } : p);
+    saveShiftCloses(closes);
+  } catch { /* ignore */ }
+
+  // SHORT order numbers count per shift; carry the count over so the next
+  // order doesn't restart at 001 and collide with one already taken.
+  const from = await edb.meta.get(`orderSeq:${localId}`);
+  if (from) {
+    const to = await edb.meta.get(`orderSeq:${serverId}`);
+    await edb.meta.put({ key: `orderSeq:${serverId}`, value: Math.max(Number(from.value) || 0, Number(to?.value) || 0) });
+  }
+
+  const orders = useViews.getState().orders;
+  const patched: typeof orders = {};
+  for (const [id, o] of Object.entries(orders)) patched[id] = o.shiftId === localId ? { ...o, shiftId: serverId } : o;
+  useViews.getState()._setSnapshot({ orders: patched });
+}
+
+// One at a time: every drain ends here, and drains overlap (a kick lands while
+// the previous finalise is still waiting on the network). Without this each
+// one replayed the close and toasted "finished syncing" again.
+let finalising = false;
 
 async function finalisePendingSyncShiftIfDrained(): Promise<void> {
-  let shiftId: string | null = null;
-  try { shiftId = localStorage.getItem(PENDING_SYNC_SHIFT_KEY); } catch { /* ignore */ }
-  if (!shiftId) return;
+  if (finalising) return;
+  finalising = true;
+  try {
+    await finalisePendingSyncShift();
+  } finally {
+    finalising = false;
+  }
+}
 
-  const remaining = await edb.events.where('syncState').anyOf(NON_TERMINAL_STATES).count();
-  if (remaining > 0) return;
+async function finalisePendingSyncShift(): Promise<void> {
+  let localShiftId: string | null = null;
+  try { localShiftId = localStorage.getItem(PENDING_SYNC_SHIFT_KEY); } catch { /* ignore */ }
+  if (!localShiftId) return;
+  // A shift opened AND closed offline: the server has to learn it exists
+  // before a close for it can mean anything.
+  if (isShiftPendingOpen(localShiftId)) return;
+  const shiftId = resolveShiftId(localShiftId);
+
+  const remaining = await getShiftSyncStatus(shiftId);
+  if (remaining.pending > 0 || remaining.rejected > 0) return;
 
   // The close itself may never have reached the server (closed offline).
   // Replay it first — sync-complete is meaningless on a shift the server
@@ -1312,13 +1948,14 @@ async function finalisePendingSyncShiftIfDrained(): Promise<void> {
   try {
     const res = await fetchWithTimeout(`${API_URL}/api/shifts/${shiftId}/sync-complete`, {
       method: 'POST',
-      headers: authHeaders(),
+      headers: await closeAuthHeaders(),
       // Nothing more to send — the server recomputes from the DB, which now
       // has every one of this shift's orders/payments.
       body: JSON.stringify({}),
     });
-    if (res.ok || res.status === 400 /* already closed / not pending */) {
-      try { localStorage.removeItem(PENDING_SYNC_SHIFT_KEY); } catch { /* ignore */ }
+    if (res.ok) {
+      saveShiftCloses(pendingShiftCloses().slice(1));
+      kickOutbox('immediate');
       if (poisonedOrAbandoned === 0) {
         try {
           const { toast } = await import('sonner');

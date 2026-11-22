@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useCartStore } from '@/lib/store';
 import { useRouter, usePathname, useSearchParams } from 'next/navigation';
 import { useQueryClient } from '@tanstack/react-query';
@@ -14,8 +14,9 @@ import { toast } from 'sonner';
 import { TopBarProvider } from '@/contexts/TopBarContext';
 import { SocketProvider, useSocket } from '@/contexts/SocketContext';
 import { POSTopBar } from '@/components/POSTopBar';
-import { getPosSession, getPosShift, getToken } from '@/lib/pos-session';
+import { getPosSession, getPosShift, getToken, resolveActiveShiftId } from '@/lib/pos-session';
 import { useBrandingStore } from '@/lib/branding-store';
+import { resolveTaxConfig } from '@/lib/pricing';
 import { QuickStockAlertModal, StockAlertPayload } from '@/components/QuickStockAlertModal';
 import { OrphanResolutionModal, OrphanOrder } from '@/components/shift/OrphanResolutionModal';
 import { ManagerOverlayBar } from '@/components/ManagerOverlayBar';
@@ -23,6 +24,11 @@ import { useManagerOverlay } from '@/lib/manager-overlay';
 import { useTerminalSettings } from '@/lib/terminal-settings';
 import { ViewModeBanner } from '@/components/ViewModeBanner';
 import { allowsViewMode } from '@/lib/view-mode';
+import { API_URL } from '@/lib/api';
+import { resumeOfflineFollowUps } from '@/lib/offline-auth';
+import { markSessionExpired, sessionLooksExpired } from '@/lib/session-guard';
+import { SessionExpiredDialog } from '@/components/SessionExpiredDialog';
+import { ConnectionBanner } from '@/components/ConnectionBanner';
 
 // Spec Part 2 — a cashier's / waiter's live board is scoped to their own
 // open shift; a branch manager / admin sees the whole branch. The server
@@ -33,6 +39,83 @@ function liveOrdersScope(): { shiftId?: string | null } {
   const isManager = sess?.role === 'BRANCH_MANAGER' || sess?.role === 'TENANT_ADMIN';
   if (isManager) return {};
   return { shiftId: getPosShift()?.shiftId ?? null };
+}
+
+// Reads whatever is currently in useBrandingStore and pushes its derived
+// effects (CSS var, cart-store tax config, currency) out to the rest of the
+// app. Module-level (not just the mount effect's closure) so the socket
+// reconnect handler can call it again after setBranding() with fresh data —
+// see the "missed while disconnected" comment on that handler below.
+function applyBranding() {
+  const branding = useBrandingStore.getState().branding;
+  const root = document.documentElement;
+  if (branding.primaryColor) {
+    root.style.setProperty('--pos-primary', branding.primaryColor);
+    root.style.setProperty('--pos-primary-dim', branding.primaryColor + '1F');
+  }
+
+  // One resolver (lib/pricing.ts) rather than a hand-rolled copy per call site:
+  // it merges `branding.pos.*` over the top level, normalises percent-vs-decimal
+  // rates, and defaults consistently. This block and handleBrandingUpdated below
+  // used to do it twice, slightly differently — the socket copy silently dropped
+  // cashTaxNote/cardTaxNote and the service-charge fields, so a live push from
+  // the admin panel could leave the terminal in a state a page reload wouldn't.
+  const tax = resolveTaxConfig(branding);
+  useCartStore.getState().setSession({
+    cashTaxEnabled: tax.cashTaxEnabled,
+    cashTaxRate: tax.cashTaxRate,
+    cashTaxLabel: tax.cashTaxLabel,
+    cashTaxNote: tax.cashTaxNote,
+    cardTaxEnabled: tax.cardTaxEnabled,
+    cardTaxRate: tax.cardTaxRate,
+    cardTaxLabel: tax.cardTaxLabel,
+    cardTaxNote: tax.cardTaxNote,
+    showDualTaxOnReceipt: tax.showDualTaxOnReceipt,
+    taxRoundingMethod: tax.taxRoundingMethod,
+    serviceChargeEnabled: tax.serviceChargeEnabled,
+    serviceChargeRate: tax.serviceChargeRate,
+  });
+
+  if (branding.currency) {
+    useCartStore.getState().setSession({ currency: branding.currency });
+  }
+}
+
+// Re-pulls tables + this terminal's live orders from the server. Called on
+// mount and again on every socket reconnect (see below) — a replay of the
+// local event log is a best-effort optimisation, but the network pull is
+// what actually guarantees the board is correct after a cold start or after
+// missing an unknown number of order:*/table:* events while disconnected.
+function pullServerState() {
+  const s = getPosSession();
+  if (!s?.branchId) return;
+  seedTablesFromServer(s.branchId).catch(console.error);
+  refreshOrders(s.branchId, liveOrdersScope()).catch(console.error);
+}
+
+// GET /api/pos/branding + reapply — the reconciliation half of the reconnect
+// handler. A terminal only ever learns branding/tax/Part-13 config two ways:
+// the pin-login response, or a live tenant:branding_updated socket push.
+// Socket.IO does not replay missed events to a reconnecting client, so
+// whatever an admin changed while this terminal's socket was down (laptop
+// sleep, wifi drop) would otherwise sit stale until the next unrelated push
+// happened to arrive — which might be never. The fetched object is always a
+// complete, defaulted snapshot (never a partial diff like the live push), so
+// a full replace is correct here, unlike handleBrandingUpdated's merge.
+async function syncBrandingFromServer(setBranding: (b: Record<string, any>) => void) {
+  try {
+    const res = await fetch(`${API_URL}/api/pos/branding`, {
+      headers: { Authorization: `Bearer ${getToken()}` },
+    });
+    if (!res.ok) return;
+    const { branding } = await res.json();
+    if (!branding) return;
+    setBranding(branding);
+    localStorage.setItem('pos_branding', JSON.stringify(branding));
+    applyBranding();
+  } catch {
+    // Best-effort — the next live push or the next reconnect will retry.
+  }
 }
 
 const ROUTE_SKIP = ['/login', '/pos/shift', '/pos/settings'];
@@ -95,6 +178,79 @@ function POSLayoutInner({ children }: { children: React.ReactNode }) {
   const [stockAlert, setStockAlert] = useState<StockAlertPayload | null>(null);
   const [orphans, setOrphans] = useState<OrphanOrder[]>([]);
 
+  // After an offline sign-in: re-check the PIN with the server for a fresh
+  // token, and report a break that ended offline. Offline, every screen change
+  // is a full page load, so this picks the work back up on each one.
+  useEffect(() => { resumeOfflineFollowUps(); }, []);
+
+  // A shift can end without this terminal doing anything: a manager force-
+  // closes it from the dashboard, or the inactivity sweep marks it abandoned.
+  // The terminal never heard, and kept showing "on shift 23h" and taking
+  // orders against a shift the server had closed. resolveActiveShiftId asks
+  // the server and clears the local shift when nothing is open (it leaves a
+  // shift opened offline alone); when that happens, say so and go to the
+  // open-shift screen.
+  useEffect(() => {
+    let busy = false;
+    const check = async () => {
+      const shift = getPosShift();
+      const me = getPosSession();
+      if (busy || navigator.onLine === false || !shift || !me) return;
+      // Only the signed-in person's own shift: /current answers for them, so
+      // a manager signing in here must not clear the cashier's shift.
+      if (shift.userId && shift.userId !== me.userId) return;
+      busy = true;
+      try {
+        const before = getPosShift()?.shiftId;
+        const now = await resolveActiveShiftId(API_URL);
+        if (before && !now) {
+          const cur = useCartStore.getState().session;
+          useCartStore.setState({ session: { ...cur, shiftId: null } });
+          toast.message('Your shift was closed from the dashboard', {
+            description: 'Open a new shift to keep taking orders.',
+            duration: 10000,
+          });
+          router.replace('/pos/shift/open');
+        }
+      } finally {
+        busy = false;
+      }
+    };
+    check();
+    const id = setInterval(check, 5 * 60_000);
+    const onVisible = () => { if (document.visibilityState === 'visible') check(); };
+    document.addEventListener('visibilitychange', onVisible);
+    return () => {
+      clearInterval(id);
+      document.removeEventListener('visibilitychange', onVisible);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // Ask for the PIN when the 12-hour server session runs out, rather than
+  // waiting for the first request to fail (lib/session-guard.ts). Checked on
+  // load, when the screen comes back into view, and every minute.
+  useEffect(() => {
+    const check = () => {
+      if (navigator.onLine !== false && sessionLooksExpired()) markSessionExpired();
+    };
+    check();
+    const id = setInterval(check, 60_000);
+    const onVisible = () => { if (document.visibilityState === 'visible') check(); };
+    document.addEventListener('visibilitychange', onVisible);
+    window.addEventListener('online', check);
+    return () => {
+      clearInterval(id);
+      document.removeEventListener('visibilitychange', onVisible);
+      window.removeEventListener('online', check);
+    };
+  }, []);
+  // Set true on this terminal's first successful connect; a later 'connect'
+  // (Socket.IO auto-reconnecting after a drop) then reads as a genuine
+  // reconnect, not just an initial-mount connect the mount effect already
+  // covers — see the resync handler in the socket-listeners effect below.
+  const hasConnectedBefore = useRef(false);
+
   useEffect(() => {
     setIsMounted(true);
   }, []);
@@ -138,45 +294,6 @@ function POSLayoutInner({ children }: { children: React.ReactNode }) {
       } catch (e) {}
     }
     setBranding(stored);
-
-    const applyBranding = () => {
-      const branding = useBrandingStore.getState().branding;
-      const root = document.documentElement;
-      if (branding.primaryColor) {
-        root.style.setProperty('--pos-primary', branding.primaryColor);
-        // Calculate dim version:
-        root.style.setProperty('--pos-primary-dim', branding.primaryColor + '1F');
-      }
-
-      // Sync dual-tax config from branding into the Zustand session so
-      // CheckoutModal always uses the latest tenant-configured rates
-      if (branding.cashTaxRate !== undefined || branding.cardTaxRate !== undefined) {
-        useCartStore.getState().setSession({
-          cashTaxEnabled: branding.cashTaxEnabled ?? false,
-          cashTaxRate: (branding.cashTaxRate ?? 5) / 100,
-          cashTaxLabel: branding.cashTaxLabel ?? 'GST (Cash)',
-          cashTaxNote: branding.cashTaxNote ?? null,
-          cardTaxEnabled: branding.cardTaxEnabled ?? false,
-          cardTaxRate: (branding.cardTaxRate ?? 17) / 100,
-          cardTaxLabel: branding.cardTaxLabel ?? 'GST (Card/Digital)',
-          cardTaxNote: branding.cardTaxNote ?? null,
-          showDualTaxOnReceipt: branding.showDualTaxOnReceipt ?? true,
-          taxRoundingMethod: branding.taxRoundingMethod ?? 'ROUND',
-          serviceChargeEnabled: branding.serviceChargeEnabled ?? false,
-          serviceChargeRate: branding.serviceChargeRate ?? 10,
-        });
-      }
-
-      // This branch's own currency — previously the session always kept
-      // its hardcoded 'PKR' default no matter what the branch was actually
-      // configured with in Add/Edit Branch. (Timezone isn't wired the same
-      // way: nothing in the POS UI currently reads a session-level
-      // timezone at all — every date/time display uses the browser's own
-      // local time — so storing one here wouldn't change any behavior yet.)
-      if (branding.currency) {
-        useCartStore.getState().setSession({ currency: branding.currency });
-      }
-    };
     applyBranding();
 
     // Outbox drain loop (lib/core/outbox.ts) — ships queued events from the
@@ -221,12 +338,6 @@ function POSLayoutInner({ children }: { children: React.ReactNode }) {
     // local log is a best-effort optimisation, but a rejection there (a
     // corrupt IndexedDB row, a quota error mid-read) must NOT be what leaves
     // the terminal with no orders and no floor plan. `finally`, not `then`.
-    const pullServerState = () => {
-      const s = getPosSession();
-      if (!s?.branchId) return;
-      seedTablesFromServer(s.branchId).catch(console.error);
-      refreshOrders(s.branchId, liveOrdersScope()).catch(console.error);
-    };
     rebuildViews().catch(console.error).finally(pullServerState);
 
     // Prefetch every POS route bundle right after login so tab switching
@@ -269,14 +380,21 @@ function POSLayoutInner({ children }: { children: React.ReactNode }) {
   // left under a now-closed shift at this branch. If so, block with the
   // resolution modal until every one is adopted or cancelled. Re-runs on
   // navigation so it also catches the first hop out of the shift-open flow.
+  // Keyed on whether this is a working screen, NOT on `pathname` — an effect
+  // keyed on the path re-ran on every single tab switch, so moving between
+  // Home/Menu/Tickets/Tables fired a fresh GET /api/pos/orphans each time. An
+  // orphan is created by a shift closing elsewhere, not by a cashier changing
+  // screens; checking on entry to the working area (and on the explicit
+  // recheck after resolving one) is the whole requirement.
+  const onWorkingScreen =
+    pathname.startsWith('/pos') &&
+    !pathname.startsWith('/pos/shift') &&
+    !pathname.startsWith('/pos/kds') &&
+    !pathname.startsWith('/pos/login');
+
   useEffect(() => {
     const shift = getPosShift();
     const s = getPosSession();
-    const onWorkingScreen =
-      pathname.startsWith('/pos') &&
-      !pathname.startsWith('/pos/shift') &&
-      !pathname.startsWith('/pos/kds') &&
-      !pathname.startsWith('/pos/login');
     if (!shift?.shiftId || !s?.branchId || !onWorkingScreen) {
       setOrphans([]);
       return;
@@ -285,7 +403,7 @@ function POSLayoutInner({ children }: { children: React.ReactNode }) {
     (async () => {
       try {
         const res = await fetch(
-          `${process.env.NEXT_PUBLIC_API_URL ?? 'http://localhost:3001'}/api/pos/orphans?branchId=${s.branchId}`,
+          `${API_URL}/api/pos/orphans?branchId=${s.branchId}`,
           { headers: { Authorization: `Bearer ${getToken()}` } },
         );
         if (!res.ok || cancelled) return;
@@ -296,7 +414,7 @@ function POSLayoutInner({ children }: { children: React.ReactNode }) {
       }
     })();
     return () => { cancelled = true; };
-  }, [pathname]);
+  }, [onWorkingScreen]);
 
   // Spec Part 10 — a manager overlay cannot take a payment or build an order.
   // Walking onto the order/checkout or receipt screen ends it, and the
@@ -331,7 +449,7 @@ function POSLayoutInner({ children }: { children: React.ReactNode }) {
     const s = getPosSession();
     if (!s?.branchId) return;
     fetch(
-      `${process.env.NEXT_PUBLIC_API_URL ?? 'http://localhost:3001'}/api/pos/orphans?branchId=${s.branchId}`,
+      `${API_URL}/api/pos/orphans?branchId=${s.branchId}`,
       { headers: { Authorization: `Bearer ${getToken()}` } },
     )
       .then((r) => (r.ok ? r.json() : []))
@@ -361,25 +479,13 @@ function POSLayoutInner({ children }: { children: React.ReactNode }) {
       const updated = { ...existing, ...data };
       setBranding(updated);
       localStorage.setItem('pos_branding', JSON.stringify(updated));
-      
-      if (data.primaryColor) {
-        document.documentElement.style.setProperty('--pos-primary', data.primaryColor);
-        document.documentElement.style.setProperty('--pos-primary-dim', data.primaryColor + '1F');
-      }
-
-      if (data.cashTaxRate !== undefined || data.cardTaxRate !== undefined) {
-        useCartStore.getState().setSession({
-          cashTaxEnabled: data.cashTaxEnabled ?? false,
-          cashTaxRate: (data.cashTaxRate ?? 5) / 100,
-          cashTaxLabel: data.cashTaxLabel ?? 'GST (Cash)',
-          cardTaxEnabled: data.cardTaxEnabled ?? false,
-          cardTaxRate: (data.cardTaxRate ?? 17) / 100,
-          cardTaxLabel: data.cardTaxLabel ?? 'GST (Card/Digital)',
-          showDualTaxOnReceipt: data.showDualTaxOnReceipt ?? true,
-          taxRoundingMethod: data.taxRoundingMethod ?? 'ROUND',
-        });
-      }
-
+      // A live push is a PARTIAL diff, so derive from the merged result, not
+      // from `data` — and go through applyBranding so a push and a reload
+      // produce identical state. The previous inline copy read `data.*` with
+      // its own defaults, meaning a push that didn't happen to include, say,
+      // cashTaxEnabled reset it to false on this terminal until the next
+      // reload.
+      applyBranding();
       toast.info('Settings synced from Admin Panel');
     };
 
@@ -389,6 +495,9 @@ function POSLayoutInner({ children }: { children: React.ReactNode }) {
         const existing = existingStr ? JSON.parse(existingStr) : {};
         const updated = { ...existing, ...settings };
         localStorage.setItem('pos_tenant_settings', JSON.stringify(updated));
+        const current = useBrandingStore.getState().branding;
+        setBranding({ ...current, ...settings, pos: { ...current.pos, ...settings.pos }, kitchen: { ...current.kitchen, ...settings.kitchen } });
+        applyBranding();
       } catch {}
     };
 
@@ -428,6 +537,22 @@ function POSLayoutInner({ children }: { children: React.ReactNode }) {
       });
     };
 
+    // Reconnect reconciliation. Socket.IO does not replay events a client
+    // missed while disconnected (laptop sleep, wifi drop) — anything an
+    // admin changed, or any order/table event that fired, during the outage
+    // would otherwise sit stale until the next unrelated push happened to
+    // arrive. Treat a reconnect like a remount: re-pull branding + tables +
+    // this terminal's live orders. The very first connect on mount is
+    // skipped since the mount effect just did exactly this a moment ago.
+    const handleConnect = () => {
+      if (hasConnectedBefore.current) {
+        syncBrandingFromServer(setBranding);
+        pullServerState();
+      }
+      hasConnectedBefore.current = true;
+    };
+
+    socket.on('connect', handleConnect);
     socket.on('menu:published', handleMenuPublished);
     socket.on('menu:price_changed', handleMenuPriceChanged);
     socket.on('tenant:branding_updated', handleBrandingUpdated);
@@ -460,6 +585,7 @@ function POSLayoutInner({ children }: { children: React.ReactNode }) {
     window.addEventListener('focus', handleVisible);
 
     return () => {
+      socket.off('connect', handleConnect);
       socket.off('menu:published', handleMenuPublished);
       socket.off('menu:price_changed', handleMenuPriceChanged);
       socket.off('tenant:branding_updated', handleBrandingUpdated);
@@ -529,9 +655,10 @@ function POSLayoutInner({ children }: { children: React.ReactNode }) {
   const hideBottomNav = pathname.startsWith('/pos/kds');
 
   return (
-    <div className="flex flex-col h-screen select-none bg-[var(--pos-bg-base)] text-[#0F172A] overflow-hidden font-body-md">
+    <div className="flex flex-col h-dvh select-none bg-[var(--pos-bg-base)] text-ink overflow-hidden font-body-md">
       <NavigationProgress />
       {!hideTopBar && <POSTopBar />}
+      {!hideTopBar && <ConnectionBanner />}
       <ManagerOverlayBar />
       {!hideTopBar && <ViewModeBanner />}
       {/* Dynamic Content Area. Held behind `isMounted` for the first paint:
@@ -569,6 +696,8 @@ function POSLayoutInner({ children }: { children: React.ReactNode }) {
           onResolved={recheckOrphans}
         />
       )}
+
+      <SessionExpiredDialog />
     </div>
   );
 }

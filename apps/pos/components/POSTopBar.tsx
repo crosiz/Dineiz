@@ -1,7 +1,8 @@
 'use client';
 
+import { Modal } from '@/components/ui/Modal';
 import React, { useContext, useEffect, useState, useRef } from 'react';
-import { useRouter } from 'next/navigation';
+import { usePathname, useRouter } from 'next/navigation';
 import { TopBarStateContext } from '../contexts/TopBarContext';
 import { useCartStore } from '@/lib/store';
 import { getPosSession, getPosShift, getToken, clearPosSession, setPosBreak, resolveActiveShiftId } from '@/lib/pos-session';
@@ -14,25 +15,56 @@ import { ShiftCloseBlockerModal } from '@/components/ShiftCloseBlockerModal';
 import { ConfirmModal } from '@/components/ui/ConfirmModal';
 import { AdminPinModal } from '@/components/AdminPinModal';
 import { DineizLogo } from './ui/DineizLogo';
-import { Maximize2, Minimize2, Clock, Coffee, LogOut, ArrowLeft, Wallet, RefreshCw, ShieldAlert, Settings, Unlock, ShoppingBag } from 'lucide-react';
+import { Maximize2, Minimize2, Clock, Coffee, LogOut, ArrowLeft, Wallet, RefreshCw, ShieldAlert, Settings, Unlock, ShoppingBag, MoreHorizontal, Check } from 'lucide-react';
 import { StartManagerOverrideModal } from '@/components/StartManagerOverrideModal';
 import { SyncHealthDot } from '@/components/SyncHealthDot';
+import { useShiftActions } from '@/lib/shift-actions';
 import { useManagerOverlay } from '@/lib/manager-overlay';
-import { hasUnsyncedEvents, getUnsyncedSummary, kickOutbox, type UnsyncedSummary } from '@/lib/core/outbox';
-import { startBreak } from '@/lib/core/commands';
+import { hasUnsyncedEvents, getUnsyncedSummary, kickOutbox, flushOutbox, isSettledLocally, type UnsyncedSummary } from '@/lib/core/outbox';
+import { startSavedBreak } from '@/lib/offline-break';
 import { saveCartDraft, type CartDraft } from '@/lib/core/drafts';
+import { API_URL } from '@/lib/api';
+
+// An order the server still counts as open but that this terminal has already
+// settled (paid, cancelled) is not a blocker: it's in the queue, and the close
+// screen's sync step sends it before the close itself goes out.
+function realBlockers(blockers: any[] | undefined): any[] {
+  return (blockers || [])
+    .map((b) => {
+      if (!Array.isArray(b.orders)) return b;
+      const orders = b.orders.filter((o: any) => !isSettledLocally(o));
+      return { ...b, orders, count: orders.length };
+    })
+    .filter((b) => !Array.isArray(b.orders) || b.orders.length > 0);
+}
 
 export function POSTopBar() {
   const config = useContext(TopBarStateContext);
   const router = useRouter();
   const session = useCartStore((s) => s.session);
-  const [clockStr, setClockStr] = useState('00:00:00');
+  const [clockStr, setClockStr] = useState('00:00');
   const [isOnline, setIsOnline] = useState(true);
   const [isMounted, setIsMounted] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
 
   // Profile Dropdown State
   const [isDropdownOpen, setIsDropdownOpen] = useState(false);
+  // Phone "…" menu: a page's actions with their names, where the row of
+  // bare icon buttons doesn't fit (and didn't say what each one did).
+  const [isMoreOpen, setIsMoreOpen] = useState(false);
+  const moreRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!isMoreOpen) return;
+    const close = (e: MouseEvent) => { if (moreRef.current && !moreRef.current.contains(e.target as Node)) setIsMoreOpen(false); };
+    document.addEventListener('mousedown', close);
+    return () => document.removeEventListener('mousedown', close);
+  }, [isMoreOpen]);
+  // The bottom bar's own tabs have nowhere to go "back" to; the bar is the
+  // navigation. Back is for screens reached from somewhere (the order screen
+  // from a table, a report from Admin).
+  const pathname = usePathname();
+  const isRootTab = ['/pos/home', '/pos/tickets', '/pos/tables', '/pos/stock'].includes(pathname ?? '');
+  const showBack = !!(config.showBackButton && config.backPath && !isRootTab);
   const [shiftDuration, setShiftDuration] = useState('');
   const dropdownRef = useRef<HTMLDivElement>(null);
 
@@ -77,48 +109,50 @@ export function POSTopBar() {
   // order from inside the blocker list. Clears the blocker modal and drops
   // them into the close flow the moment nothing is blocking any more, so they
   // never have to re-open the menu and start over.
+  // Home's shift buttons ask for these through lib/shift-actions.ts so the
+  // same dialogs and checks run whichever button was pressed.
+  const shiftRequest = useShiftActions((s) => s.request);
+  useEffect(() => {
+    if (!shiftRequest) return;
+    useShiftActions.getState().clear();
+    if (shiftRequest === 'close') void handleCloseShiftClick();
+    else if (shiftRequest === 'cash') setIsCashDrawerOpen(true);
+    else if (shiftRequest === 'break') setShowTakeBreakConfirm(true);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [shiftRequest]);
+
   const recheckCanClose = async () => {
     if (!session.branchId || !session.shiftId) return;
     try {
       const token = localStorage.getItem('pos_token');
-      const res = await fetch(`${process.env.NEXT_PUBLIC_API_URL || 'http://localhost:3001'}/api/shifts/can-close?shiftId=${session.shiftId}&branchId=${session.branchId}`, {
+      const res = await fetch(`${API_URL}/api/shifts/can-close?shiftId=${session.shiftId}&branchId=${session.branchId}`, {
         headers: { Authorization: `Bearer ${token}` },
       });
       if (!res.ok) return;
       const data = await res.json();
-      if (data.canClose) {
+      const real = data.canClose ? [] : realBlockers(data.blockers);
+      if (real.length === 0) {
         setIsBlockerOpen(false);
         setBlockers([]);
         setIsCloseShiftOpen(true);
       } else {
-        setBlockers(data.blockers || []);
+        setBlockers(real);
       }
     } catch { /* offline — the list stays as-is, override is still available */ }
   };
 
   const handleCloseShiftClick = async () => {
     setIsDropdownOpen(false);
-
-    if (!session.branchId || !session.shiftId) {
-      setIsCloseShiftOpen(true);
-      return;
-    }
-
-    // Open immediately — CloseShiftModal has its own "Calculating totals…"
-    // loading state, so the cashier sees feedback the instant they tap
-    // instead of a frozen menu while this validation call is in flight
-    // (previously this fetch had to resolve, cold Neon connection and all,
-    // before the modal appeared at all). The can-close check still runs, in
-    // the background — if it turns out the shift is blocked, swap to the
-    // blocker modal instead.
+    // The close dialog owns sync, verification and blockers in one flow.
     setIsCloseShiftOpen(true);
 
     try {
+      // Send what this terminal is still holding before asking the server
+      // what's open. Asking first reported an order paid a moment ago as
+      // unpaid, and blocked the close over an order that wasn't open.
+      await flushOutbox(8000);
       const token = localStorage.getItem('pos_token');
-      // Every other POS call falls back to :3001; this one said :8080, so on a
-      // dev machine without NEXT_PUBLIC_API_URL set the close-shift guard
-      // silently failed its check.
-      const res = await fetch(`${process.env.NEXT_PUBLIC_API_URL || 'http://localhost:3001'}/api/shifts/can-close?shiftId=${session.shiftId}&branchId=${session.branchId}`, {
+      const res = await fetch(`${API_URL}/api/shifts/can-close?shiftId=${session.shiftId}&branchId=${session.branchId}`, {
         headers: { Authorization: `Bearer ${token}` }
       });
 
@@ -126,16 +160,16 @@ export function POSTopBar() {
       const data = await res.json();
 
       if (!data.canClose) {
+        const real = realBlockers(data.blockers);
+        if (real.length === 0) return;
         setIsCloseShiftOpen(false);
-        setBlockers(data.blockers || []);
+        setBlockers(real);
         setIsBlockerOpen(true);
       }
     } catch (e) {
-      console.warn('Shift close validation error', e);
-      toast.error('Could not validate shift status. Please try again.');
+      console.warn('Shift close validation skipped', e);
     }
   };
-
   const toggleFullscreen = () => {
     if (!document.fullscreenElement) {
       document.documentElement.requestFullscreen().catch(() => { });
@@ -144,11 +178,12 @@ export function POSTopBar() {
     }
   };
 
-  // Live clock
+  // Live clock. Hours and minutes: a seconds digit ticking in the corner
+  // pulls the eye every second and tells nobody anything.
   useEffect(() => {
-    const updateTime = () => setClockStr(new Date().toTimeString().split(' ')[0]);
+    const updateTime = () => setClockStr(new Date().toTimeString().slice(0, 5));
     updateTime();
-    const interval = setInterval(updateTime, 1000);
+    const interval = setInterval(updateTime, 15_000);
     return () => clearInterval(interval);
   }, []);
 
@@ -242,25 +277,30 @@ export function POSTopBar() {
       const db = getDB();
       if (db.heldOrders) await db.heldOrders.put(heldOrder);
       if (navigator.onLine && getToken()) {
-        fetch(`${process.env.NEXT_PUBLIC_API_URL || 'http://localhost:3001'}/api/orders/held`, {
+        fetch(`${API_URL}/api/orders/held`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${getToken()}` },
           body: JSON.stringify(heldOrder),
         }).catch(() => { /* saved locally is enough */ });
       }
     } catch {
-      /* local storage unavailable — fall through, the cart is still cleared */
+      throw new Error('The order could not be saved on this device. Your cart has been kept.');
     }
   };
 
   const holdCartThenSignOut = async () => {
     setHoldBusy(true);
-    await holdCurrentCart();
-    useCartStore.getState().clearCart();
-    setHoldBusy(false);
-    setShowCartWarning(false);
-    toast.success('Order held. Find it in Tickets → On Hold');
-    await continueSignOut();
+    try {
+      await holdCurrentCart();
+      useCartStore.getState().clearCart();
+      setShowCartWarning(false);
+      toast.success('Order held. Find it in Tickets → On Hold');
+      await continueSignOut();
+    } catch (error: any) {
+      toast.error(error.message || 'Could not hold the order. Your cart is unchanged.');
+    } finally {
+      setHoldBusy(false);
+    }
   };
 
   const discardCartThenSignOut = async () => {
@@ -317,19 +357,38 @@ export function POSTopBar() {
   const avatarTitle = isMounted ? (session.cashierName || 'Operator') : 'Operator';
   const cashierRole = posSession?.role?.replace(/_/g, ' ') || 'CASHIER';
 
-  let roleBadgeStyle = 'bg-[#E2E8F0] text-[#475569]'; // default gray for Cashier
-  if (posSession?.role === 'WAITER') roleBadgeStyle = 'bg-blue-100 text-blue-700';
+  let roleBadgeStyle = 'bg-hover text-ink-2'; // default gray for Cashier
+  if (posSession?.role === 'WAITER') roleBadgeStyle = 'bg-info/10 text-info';
   else if (posSession?.role === 'BRANCH_MANAGER' || posSession?.role === 'TENANT_ADMIN') {
-    roleBadgeStyle = 'bg-[var(--pos-primary,#F59E0B)] text-white';
+    roleBadgeStyle = 'bg-brand text-on-brand';
   }
 
   return (
     <>
-      <header className="flex items-center justify-between whitespace-nowrap border-b border-[#E2E8F0] bg-white px-6 py-3 shrink-0 h-[72px] sticky top-0 z-40 shadow-sm">
+      {/* Outer wrapper carries the safe-area gutter as EXTRA space above the
+          header (box-sizing:border-box means padding-top on the h-[72px] row
+          itself would eat into its content height instead) — needed since
+          layout.tsx declares statusBarStyle "black-translucent", which draws
+          content under the iOS status bar/notch in standalone PWA mode. The
+          header's own 72px height is left untouched: ClientTableMap.tsx hard-
+          codes `calc(100vh - 72px - 64px)` against this exact value. */}
+      <div className="shrink-0 sticky top-0 z-[var(--z-nav)] bg-white pt-safe">
+      <header className="flex items-center justify-between gap-2 whitespace-nowrap border-b border-line bg-white px-3 sm:px-6 h-14 lg:h-[72px] lg:shadow-sm">
 
-        {/* Left Slot: Logo & Titles */}
-        <div className="flex items-center gap-3.5 text-[#0F172A] min-w-[280px]">
-          {config.showBackButton && config.backPath && (
+        {/* Left Slot: Logo & Titles. max-w caps this slot's own footprint —
+            a page's pageTitle/breadcrumb can be arbitrarily wide (order/
+            page.tsx's breadcrumb is 4 separate badges) and flexbox never
+            actually shrinks a sibling whose flex-basis is content-derived
+            (this slot's `flex: 0 1 auto`) as long as the OTHER siblings are
+            flex-1 (basis 0%, they just grow into whatever's left) — removing
+            shrink-0 alone did nothing, the shrink algorithm was never even
+            triggered. On a 768px tablet, order/page.tsx's breadcrumb alone
+            pushed this slot to 550px, leaving ~100px split between the
+            order-type selector and the avatar cluster. A real max-width is
+            what forces the title/breadcrumb block below to actually need
+            its own truncate/scroll. */}
+        <div className="flex items-center gap-2.5 sm:gap-3.5 text-ink min-w-0 shrink-0 max-w-[64%] lg:max-w-[40%]">
+          {showBack && (
             <button
               onClick={() => {
                 const pathname = window.location.pathname;
@@ -340,63 +399,112 @@ export function POSTopBar() {
                   router.push(config.backPath!);
                 }
               }}
-              className="px-2.5 py-1.5 rounded-xl bg-[#F1F5F9] border border-[#CBD5E1] text-[#334155] font-medium text-[13px] flex items-center gap-1.5 hover:text-[#0F172A] hover:bg-[#E2E8F0] transition-all active:scale-95 shadow-sm"
+              aria-label="Go back"
+              className="min-w-11 h-11 px-2.5 rounded-lg text-ink-2 font-medium text-[13px] flex items-center justify-center gap-1.5 hover:bg-hover shrink-0"
             >
               <ArrowLeft size={15} />
-              Back
+              <span className="hidden sm:inline">Back</span>
             </button>
           )}
 
-          <DineizLogo
+          <div className="hidden lg:block shrink-0"><DineizLogo
             size="md"
             variant="light"
             onClick={() => router.push('/pos/home')}
-          />
+          /></div>
+          {/* Phones and portrait tablets: the D mark, so the brand is on every
+              screen (the full logo is hidden below lg). */}
+          {!showBack && (
+            <div className="lg:hidden shrink-0">
+              <DineizLogo size="md" variant="light" markOnly onClick={() => router.push('/pos/home')} />
+            </div>
+          )}
 
           {(config.pageTitle || config.breadcrumb) && (
-            <div className="flex items-center gap-3 pl-2 border-l border-[#E2E8F0]">
-              <div>
-                {config.pageTitle && <h2 className="clash-display text-lg font-bold leading-tight tracking-[-0.015em] text-[#0F172A]">{config.pageTitle}</h2>}
-                {config.breadcrumb && <div className="text-[10px] text-[#64748B] uppercase tracking-widest leading-none font-semibold">{config.breadcrumb}</div>}
+            <div className="flex items-center gap-3 lg:pl-2 lg:border-l border-line min-w-0 shrink">
+              <div className="min-w-0 shrink">
+                {config.pageTitle && <h2 className="text-[16px] font-semibold leading-tight text-ink truncate">{config.pageTitle}</h2>}
+                {/* One plain line: what's useful on this screen right now.
+                    It was 10px bold spaced capitals ("CLIFTON BRANCH"). */}
+                {config.breadcrumb && <div className="mt-0.5 text-[12px] leading-tight text-ink-3 truncate">{config.breadcrumb}</div>}
               </div>
             </div>
           )}
         </div>
 
-        {/* Center Slot: Dynamic Tools */}
-        <div className="flex-1 flex justify-center px-4">
-          {config.centerSlot}
-        </div>
+        {/* Center Slot: Dynamic Tools — min-w-0/overflow-hidden so page-
+            injected content (a legend, a filter row) clips inside its own
+            slot instead of forcing the header wider than the viewport.
+            Rendered (and only then given flex-1) solely when a page actually
+            sets one: an unconditional flex-1 wrapper here was claiming an
+            equal share of header width against the right slot even while
+            empty, halving how much room pages without a centerSlot (most of
+            them) actually had for rightActions + the avatar cluster. */}
+        {config.centerSlot && (
+          <div className="hidden lg:flex flex-1 justify-center px-4 min-w-0 overflow-hidden">
+            {config.centerSlot}
+          </div>
+        )}
 
-        {/* Right Slot: Actions + Permanent Info */}
-        <div className="flex items-center justify-end gap-4 min-w-[300px]">
-          {/* Dynamic Actions */}
-          {config.rightActions}
+        {/* Right Slot: Actions + Permanent Info — no min-width floor. The
+            "permanent" cluster (offline badge / sync dot / clock / avatar —
+            the only way to reach Sign Out, Settings, Close Shift) is
+            shrink-0 so it is NEVER the part that gives way; a page's
+            variable-width rightActions gets its own scrollable slot instead
+            of being able to push that cluster off-screen. */}
+        <div className="flex items-center justify-end gap-2 sm:gap-4 min-w-0 flex-1">
+          {config.rightActions && (
+            <div className={`${config.menuActions?.length ? 'hidden sm:flex' : 'flex'} items-center gap-2 min-w-0 overflow-x-auto no-scrollbar`}>
+              {config.rightActions}
+            </div>
+          )}
+          {!!config.menuActions?.length && (
+            <div className="relative sm:hidden shrink-0" ref={moreRef}>
+              <button
+                type="button"
+                aria-label="More actions"
+                aria-expanded={isMoreOpen}
+                onClick={() => setIsMoreOpen((o) => !o)}
+                className="w-11 h-11 grid place-items-center rounded-lg text-ink-2 hover:bg-sunken"
+              >
+                <MoreHorizontal className="w-5 h-5" />
+              </button>
+              {isMoreOpen && (
+                <div className="absolute top-12 right-0 w-64 max-w-[calc(100vw-24px)] bg-surface border border-line rounded-xl shadow-xl p-1.5 z-50">
+                  {config.menuActions.map((a) => (
+                    <button
+                      key={a.label}
+                      type="button"
+                      onClick={() => { setIsMoreOpen(false); a.onClick(); }}
+                      className="w-full h-11 px-3 rounded-lg flex items-center gap-2.5 text-left text-[14px] font-medium text-ink hover:bg-sunken"
+                    >
+                      {a.icon && <a.icon className="w-4 h-4 text-ink-3 shrink-0" />}
+                      <span className="flex-1 truncate">{a.label}</span>
+                      {a.active && <Check className="w-4 h-4 text-brand shrink-0" />}
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
 
-          {/* Separator if rightActions exist */}
-          {config.rightActions && <div className="w-[1px] h-6 bg-[#CBD5E1] mx-2"></div>}
+          {config.rightActions && <div className="w-[1px] h-6 bg-hover mx-1 sm:mx-2 shrink-0 hidden sm:block"></div>}
 
           {/* Permanent Info — deliberately minimal: only surface the
               exception (offline), not the default (online); the clock is
               plain text, not a bordered widget; fullscreen and identity
               details live one tap away in the avatar menu instead of
               sitting in the bar permanently. */}
-          <div className="flex items-center gap-4">
-            {!isOnline && (
-              <div className="flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-rose-50 border border-rose-200">
-                <span className="w-1.5 h-1.5 rounded-full bg-rose-500 pulse-red"></span>
-                <span className="text-[10px] font-bold uppercase tracking-wider text-rose-700">Offline</span>
-              </div>
-            )}
-
+          <div className="flex items-center gap-2 sm:gap-4 shrink-0">
+            {/* Offline is said in words by ConnectionBanner, under this bar. */}
             {isMounted && <SyncHealthDot />}
 
-            <span className="hidden md:inline font-mono text-[13px] font-semibold text-[#64748B] tabular-nums">{clockStr}</span>
+            <span className="hidden md:inline font-mono text-[13px] font-semibold text-ink-3 tabular-nums">{clockStr}</span>
 
             <div className="relative" ref={dropdownRef}>
               <button
                 data-testid="avatar-menu"
-                className="w-8.5 h-8.5 rounded-full flex items-center justify-center font-bold text-[13px] text-white shrink-0 hover:opacity-90 active:scale-95 transition-all shadow-xs"
+                className="w-11 h-11 rounded-full flex items-center justify-center font-bold text-[13px] text-white shrink-0 hover:opacity-90 active:scale-95 transition-all shadow-xs"
                 style={{ backgroundColor: avatarColor }}
                 title={avatarTitle}
                 onClick={() => setIsDropdownOpen(!isDropdownOpen)}
@@ -404,23 +512,23 @@ export function POSTopBar() {
               >
                 {avatarInitial}
               </button>
-              
+
               {/* Profile Dropdown Popover */}
               {isDropdownOpen && (
-                <div className="absolute top-11 right-0 w-64 bg-white border border-slate-200/90 rounded-xl shadow-xl overflow-hidden animate-in fade-in zoom-in-95 duration-100 z-50">
+                <div className="absolute top-11 right-0 w-64 max-w-[calc(100vw-24px)] bg-surface border border-line rounded-xl shadow-xl overflow-hidden animate-in fade-in zoom-in-95 duration-100 z-50">
                   {/* User Info Header */}
-                  <div className="px-4 py-3 bg-slate-50/70 border-b border-slate-200/80">
+                  <div className="px-4 py-3 bg-sunken border-b border-line">
                     <div className="flex items-center justify-between gap-2">
-                      <p className="font-bold text-slate-900 text-sm truncate">{avatarTitle}</p>
-                      <span className="text-[10px] font-mono font-semibold uppercase px-1.5 py-0.5 rounded bg-slate-200/70 text-slate-700 shrink-0">
+                      <p className="font-bold text-ink text-sm truncate">{avatarTitle}</p>
+                      <span className="text-[10px] font-mono font-semibold uppercase px-1.5 py-0.5 rounded bg-hover text-ink-2 shrink-0">
                         {cashierRole}
                       </span>
                     </div>
-                    
+
                     {/* Active Shift Row */}
-                    <div className="flex items-center justify-between mt-2 pt-2 border-t border-slate-200/60 text-xs">
-                      <span className="text-slate-500 font-medium">Shift Duration</span>
-                      <span className="font-mono font-semibold text-emerald-700 bg-emerald-50 border border-emerald-200/80 px-2 py-0.5 rounded text-[11px] tabular-nums">
+                    <div className="flex items-center justify-between mt-2 pt-2 border-t border-line text-xs">
+                      <span className="text-ink-3 font-medium">Shift Duration</span>
+                      <span className="font-mono font-semibold text-ok bg-ok/10 border border-ok/25 px-2 py-0.5 rounded text-[11px] tabular-nums">
                         {shiftDuration || 'Active'}
                       </span>
                     </div>
@@ -435,74 +543,74 @@ export function POSTopBar() {
                   <div className="p-1.5 flex flex-col gap-0.5">
                     {/* — Your shift — */}
                     <button
-                      className="w-full px-3 py-2 rounded-lg flex items-center gap-2.5 text-left text-slate-700 hover:text-slate-900 hover:bg-slate-100/80 active:bg-slate-200/70 transition-colors text-xs font-semibold"
+                      className="w-full px-3 py-2 rounded-lg flex items-center gap-2.5 text-left text-ink-2 hover:text-ink hover:bg-sunken active:bg-hover transition-colors text-xs font-semibold"
                       onClick={() => {
                         setIsDropdownOpen(false);
                         setShowTakeBreakConfirm(true);
                       }}
                     >
-                      <Coffee size={15} className="text-slate-500" />
+                      <Coffee size={15} className="text-ink-3" />
                       <span>Take a Break</span>
                     </button>
 
                     <button
-                      className="w-full px-3 py-2 rounded-lg flex items-center gap-2.5 text-left text-slate-700 hover:text-slate-900 hover:bg-slate-100/80 active:bg-slate-200/70 transition-colors text-xs font-semibold"
+                      className="w-full px-3 py-2 rounded-lg flex items-center gap-2.5 text-left text-ink-2 hover:text-ink hover:bg-sunken active:bg-hover transition-colors text-xs font-semibold"
                       onClick={handleCloseShiftClick}
                     >
-                      <Clock size={15} className="text-slate-500" />
+                      <Clock size={15} className="text-ink-3" />
                       <span>Close Shift</span>
                     </button>
 
                     <button
-                      className="w-full px-3 py-2 rounded-lg flex items-center gap-2.5 text-left text-slate-700 hover:text-slate-900 hover:bg-slate-100/80 active:bg-slate-200/70 transition-colors text-xs font-semibold"
+                      className="w-full px-3 py-2 rounded-lg flex items-center gap-2.5 text-left text-ink-2 hover:text-ink hover:bg-sunken active:bg-hover transition-colors text-xs font-semibold"
                       onClick={() => { setIsDropdownOpen(false); setIsCashDrawerOpen(true); }}
                     >
-                      <Wallet size={15} className="text-slate-500" />
+                      <Wallet size={15} className="text-ink-3" />
                       <span>Cash Drawer</span>
                     </button>
 
-                    <div className="h-[1px] bg-slate-200/80 my-1 mx-1.5" />
+                    <div className="h-[1px] bg-line my-1 mx-1.5" />
 
                     {/* — Elevated access — */}
                     <button
-                      className={`w-full px-3 py-2 rounded-lg flex items-center gap-2.5 text-left transition-colors text-xs font-semibold ${overlayActive ? 'text-amber-700 hover:bg-amber-50' : 'text-slate-700 hover:text-slate-900 hover:bg-slate-100/80 active:bg-slate-200/70'}`}
+                      className={`w-full px-3 py-2 rounded-lg flex items-center gap-2.5 text-left transition-colors text-xs font-semibold ${overlayActive ? 'text-warn hover:bg-warn/10' : 'text-ink-2 hover:text-ink hover:bg-sunken active:bg-hover'}`}
                       onClick={() => {
                         setIsDropdownOpen(false);
                         if (overlayActive) exitOverlay('MANUAL');
                         else setShowManagerOverride(true);
                       }}
                     >
-                      <Unlock size={15} className={overlayActive ? 'text-amber-600' : 'text-slate-500'} />
+                      <Unlock size={15} className={overlayActive ? 'text-warn' : 'text-ink-3'} />
                       <span>{overlayActive ? 'Exit Manager Mode' : 'Manager Override'}</span>
                     </button>
 
                     {/* — This terminal — */}
                     <button
-                      className="w-full px-3 py-2 rounded-lg flex items-center gap-2.5 text-left text-slate-700 hover:text-slate-900 hover:bg-slate-100/80 active:bg-slate-200/70 transition-colors text-xs font-semibold"
+                      className="w-full px-3 py-2 rounded-lg flex items-center gap-2.5 text-left text-ink-2 hover:text-ink hover:bg-sunken active:bg-hover transition-colors text-xs font-semibold"
                       onClick={() => { setIsDropdownOpen(false); router.push('/pos/settings'); }}
                     >
-                      <Settings size={15} className="text-slate-500" />
+                      <Settings size={15} className="text-ink-3" />
                       <span>Settings</span>
                     </button>
 
                     <button
-                      className="w-full px-3 py-2 rounded-lg flex items-center gap-2.5 text-left text-slate-700 hover:text-slate-900 hover:bg-slate-100/80 active:bg-slate-200/70 transition-colors text-xs font-semibold"
+                      className="w-full px-3 py-2 rounded-lg flex items-center gap-2.5 text-left text-ink-2 hover:text-ink hover:bg-sunken active:bg-hover transition-colors text-xs font-semibold"
                       onClick={() => { setIsDropdownOpen(false); toggleFullscreen(); }}
                     >
-                      {isFullscreen ? <Minimize2 size={15} className="text-slate-500" /> : <Maximize2 size={15} className="text-slate-500" />}
+                      {isFullscreen ? <Minimize2 size={15} className="text-ink-3" /> : <Maximize2 size={15} className="text-ink-3" />}
                       <span>{isFullscreen ? 'Exit Fullscreen' : 'Enter Fullscreen'}</span>
                     </button>
 
-                    <div className="h-[1px] bg-slate-200/80 my-1 mx-1.5" />
+                    <div className="h-[1px] bg-line my-1 mx-1.5" />
 
                     <button
-                      className="w-full px-3 py-2 rounded-lg flex items-center gap-2.5 text-left text-rose-600 hover:text-rose-700 hover:bg-rose-50 active:bg-rose-100/80 transition-colors text-xs font-semibold"
+                      className="w-full px-3 py-2 rounded-lg flex items-center gap-2.5 text-left text-danger hover:bg-danger/10 active:bg-danger/15 transition-colors text-xs font-semibold"
                       onClick={() => {
                         setIsDropdownOpen(false);
                         setShowSignOutConfirm(true);
                       }}
                     >
-                      <LogOut size={15} className="text-rose-500" />
+                      <LogOut size={15} className="text-danger" />
                       <span>Sign Out</span>
                     </button>
                   </div>
@@ -512,50 +620,48 @@ export function POSTopBar() {
           </div>
         </div>
       </header>
+      </div>
 
       {/* Sign out confirm modal */}
       {showSignOutConfirm && (
-        <div className="fixed inset-0 z-[200] flex items-center justify-center bg-slate-950/60 backdrop-blur-xs p-4 animate-in fade-in duration-150">
-          <div className="w-full max-w-[360px] bg-white border border-slate-200 rounded-2xl p-6 shadow-2xl animate-in zoom-in-95 duration-150">
-            <div className="w-10 h-10 rounded-xl bg-rose-50 border border-rose-100 text-rose-600 flex items-center justify-center mb-4">
+<Modal isOpen label="Terminal action" className="max-w-[360px] p-5 overflow-y-auto">
+            <div className="w-10 h-11 rounded-xl bg-danger/10 border border-danger/25 text-danger flex items-center justify-center mb-4">
               <LogOut size={20} />
             </div>
             
-            <h3 className="font-bold text-slate-900 text-base mb-1">Sign Out of POS?</h3>
-            <p className="text-slate-500 text-xs leading-relaxed mb-6">
-              Your session will be closed, but your <strong className="text-[var(--pos-primary,#F59E0B)]">shift will remain active</strong> for when you return.
+            <h3 className="font-bold text-ink text-base mb-1">Sign Out of POS?</h3>
+            <p className="text-ink-3 text-xs leading-relaxed mb-6">
+              Your session will be closed, but your <strong className="text-brand">shift will remain active</strong> for when you return.
             </p>
 
             <div className="flex gap-2.5 w-full">
               <button
                 onClick={() => setShowSignOutConfirm(false)}
-                className="flex-1 h-10 rounded-xl border border-slate-200 bg-slate-50 hover:bg-slate-100 text-slate-700 text-xs font-semibold transition-colors"
+                className="flex-1 h-11 rounded-xl border border-line bg-sunken hover:bg-hover text-ink-2 text-xs font-semibold transition-colors"
               >
                 Cancel
               </button>
               <button
                 onClick={handleSignOut}
-                className="flex-1 h-10 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-semibold shadow-xs transition-colors"
+                className="flex-1 h-11 rounded-xl bg-danger hover:brightness-90 text-white text-xs font-semibold shadow-xs transition-colors"
               >
                 Sign Out
               </button>
             </div>
-          </div>
-        </div>
+        </Modal>
       )}
 
       {/* Spec Part 11 — unfinished cart on sign-out. Hold It / Discard / Cancel. */}
       {showCartWarning && (
-        <div className="fixed inset-0 z-[205] flex items-center justify-center bg-slate-950/60 backdrop-blur-xs p-4 animate-in fade-in duration-150">
-          <div className="w-full max-w-[380px] bg-white border border-slate-200 rounded-2xl p-6 shadow-2xl animate-in zoom-in-95 duration-150">
-            <div className="w-10 h-10 rounded-xl bg-amber-50 border border-amber-100 text-amber-600 flex items-center justify-center mb-4">
+<Modal isOpen label="Terminal action" className="max-w-[380px] p-5 overflow-y-auto">
+            <div className="w-10 h-11 rounded-xl bg-warn/10 border border-warn/25 text-warn flex items-center justify-center mb-4">
               <ShoppingBag size={20} />
             </div>
 
-            <h3 className="font-bold text-slate-900 text-base mb-1">You have an unfinished order</h3>
-            <p className="text-slate-500 text-xs leading-relaxed mb-6">
+            <h3 className="font-bold text-ink text-base mb-1">You have an unfinished order</h3>
+            <p className="text-ink-3 text-xs leading-relaxed mb-6">
               There {useCartStore.getState().cart.length === 1 ? 'is' : 'are'}{' '}
-              <strong className="text-slate-700">
+              <strong className="text-ink-2">
                 {useCartStore.getState().cart.length} item{useCartStore.getState().cart.length === 1 ? '' : 's'}
               </strong>{' '}
               in the cart that {useCartStore.getState().cart.length === 1 ? 'hasn’t' : 'haven’t'} been sent to the
@@ -566,7 +672,7 @@ export function POSTopBar() {
               <button
                 onClick={holdCartThenSignOut}
                 disabled={holdBusy}
-                className="w-full h-10 rounded-xl bg-[var(--pos-primary,#F59E0B)] hover:brightness-105 text-white text-xs font-semibold shadow-xs transition-all disabled:opacity-60 flex items-center justify-center gap-1.5"
+                className="w-full h-11 rounded-xl bg-brand hover:brightness-105 text-white text-xs font-semibold shadow-xs transition-all disabled:opacity-60 flex items-center justify-center gap-1.5"
               >
                 {holdBusy ? <RefreshCw size={13} className="animate-spin" /> : <ShoppingBag size={13} />}
                 Hold It &amp; Sign Out
@@ -574,20 +680,19 @@ export function POSTopBar() {
               <div className="flex gap-2.5 w-full">
                 <button
                   onClick={() => setShowCartWarning(false)}
-                  className="flex-1 h-10 rounded-xl border border-slate-200 bg-slate-50 hover:bg-slate-100 text-slate-700 text-xs font-semibold transition-colors"
+                  className="flex-1 h-11 rounded-xl border border-line bg-sunken hover:bg-hover text-ink-2 text-xs font-semibold transition-colors"
                 >
                   Cancel
                 </button>
                 <button
                   onClick={discardCartThenSignOut}
-                  className="flex-1 h-10 rounded-xl border border-rose-200 bg-white hover:bg-rose-50 text-rose-600 text-xs font-semibold transition-colors"
+                  className="flex-1 h-11 rounded-xl border border-danger/25 bg-surface hover:bg-danger/10 text-danger text-xs font-semibold transition-colors"
                 >
                   Discard &amp; Sign Out
                 </button>
               </div>
             </div>
-          </div>
-        </div>
+        </Modal>
       )}
 
       {/* Blocks sign-out while unsynced events are still in flight. When
@@ -597,15 +702,14 @@ export function POSTopBar() {
           back in does, so that's offered directly instead of demanding a
           manager PIN for something that isn't actually an override. */}
       {signOutSyncing && unsyncedInfo?.blockedOnAuthOnly && (
-        <div className="fixed inset-0 z-[210] flex items-center justify-center bg-slate-950/60 backdrop-blur-xs p-4 animate-in fade-in duration-150">
-          <div className="w-full max-w-[380px] bg-white border border-slate-200 rounded-2xl p-6 shadow-2xl animate-in zoom-in-95 duration-150">
-            <div className="w-10 h-10 rounded-xl bg-amber-50 border border-amber-100 text-amber-600 flex items-center justify-center mb-4">
+<Modal isOpen label="Terminal action" className="max-w-[380px] p-5 overflow-y-auto">
+            <div className="w-10 h-11 rounded-xl bg-warn/10 border border-warn/25 text-warn flex items-center justify-center mb-4">
               <Clock size={20} />
             </div>
 
-            <h3 className="font-bold text-slate-900 text-base mb-1">Session Expired</h3>
-            <p className="text-slate-500 text-xs leading-relaxed mb-6">
-              This terminal has <strong className="text-slate-700">{unsyncedInfo.count} change{unsyncedInfo.count === 1 ? '' : 's'}</strong> saved
+            <h3 className="font-bold text-ink text-base mb-1">Session Expired</h3>
+            <p className="text-ink-3 text-xs leading-relaxed mb-6">
+              This terminal has <strong className="text-ink-2">{unsyncedInfo.count} change{unsyncedInfo.count === 1 ? '' : 's'}</strong> saved
               locally that couldn't reach the server because this session timed out. They're safe and will sync
               automatically the next time anyone signs in here — go ahead and sign out.
             </p>
@@ -613,42 +717,40 @@ export function POSTopBar() {
             <div className="flex gap-2.5 w-full">
               <button
                 onClick={cancelSignOutWait}
-                className="flex-1 h-10 rounded-xl border border-slate-200 bg-slate-50 hover:bg-slate-100 text-slate-700 text-xs font-semibold transition-colors"
+                className="flex-1 h-11 rounded-xl border border-line bg-sunken hover:bg-hover text-ink-2 text-xs font-semibold transition-colors"
               >
                 Stay Signed In
               </button>
               <button
                 onClick={() => { setSignOutSyncing(false); finishSignOut(); }}
-                className="flex-1 h-10 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-semibold shadow-xs transition-colors"
+                className="flex-1 h-11 rounded-xl bg-danger hover:brightness-90 text-white text-xs font-semibold shadow-xs transition-colors"
               >
                 Sign Out
               </button>
             </div>
-          </div>
-        </div>
+        </Modal>
       )}
 
       {signOutSyncing && unsyncedInfo && !unsyncedInfo.blockedOnAuthOnly && (
-        <div className="fixed inset-0 z-[210] flex items-center justify-center bg-slate-950/60 backdrop-blur-xs p-4 animate-in fade-in duration-150">
-          <div className="w-full max-w-[380px] bg-white border border-slate-200 rounded-2xl p-6 shadow-2xl animate-in zoom-in-95 duration-150">
-            <div className="w-10 h-10 rounded-xl bg-amber-50 border border-amber-100 text-amber-600 flex items-center justify-center mb-4">
+<Modal isOpen label="Terminal action" className="max-w-[380px] p-5 overflow-y-auto">
+            <div className="w-10 h-11 rounded-xl bg-warn/10 border border-warn/25 text-warn flex items-center justify-center mb-4">
               <RefreshCw size={20} className="animate-spin" style={{ animationDuration: '1.5s' }} />
             </div>
 
-            <h3 className="font-bold text-slate-900 text-base mb-1">Finishing Sync…</h3>
-            <p className="text-slate-500 text-xs leading-relaxed mb-3">
-              This terminal has <strong className="text-slate-700">{unsyncedInfo.count} change{unsyncedInfo.count === 1 ? '' : 's'}</strong> still
+            <h3 className="font-bold text-ink text-base mb-1">Finishing Sync…</h3>
+            <p className="text-ink-3 text-xs leading-relaxed mb-3">
+              This terminal has <strong className="text-ink-2">{unsyncedInfo.count} change{unsyncedInfo.count === 1 ? '' : 's'}</strong> still
               being sent to the server. Signing out now would leave them queued until someone logs back in here.
               {unsyncedInfo.poisoned > 0 && (
-                <span className="block mt-2 text-rose-600 font-semibold">
+                <span className="block mt-2 text-danger font-semibold">
                   {unsyncedInfo.poisoned} of these were rejected by the server and need a manager to review them.
                 </span>
               )}
             </p>
 
-            <div className="w-full h-1.5 rounded-full bg-slate-100 overflow-hidden mb-4">
+            <div className="w-full h-1.5 rounded-full bg-sunken overflow-hidden mb-4">
               <div
-                className="h-full bg-[var(--pos-primary,#F59E0B)] transition-all duration-500 ease-out"
+                className="h-full bg-brand transition-all duration-500 ease-out"
                 style={{
                   width: `${Math.max(0, Math.min(100, Math.round((1 - (unsyncedInfo?.count ?? 0) / Math.max(signOutInitialCountRef.current, 1)) * 100)))}%`,
                 }}
@@ -658,13 +760,13 @@ export function POSTopBar() {
             <div className="flex gap-2.5 w-full mb-2">
               <button
                 onClick={cancelSignOutWait}
-                className="flex-1 h-10 rounded-xl border border-slate-200 bg-slate-50 hover:bg-slate-100 text-slate-700 text-xs font-semibold transition-colors"
+                className="flex-1 h-11 rounded-xl border border-line bg-sunken hover:bg-hover text-ink-2 text-xs font-semibold transition-colors"
               >
                 Keep Working
               </button>
               <button
                 onClick={() => kickOutbox()}
-                className="flex-1 h-10 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-xs font-semibold transition-colors flex items-center justify-center gap-1.5"
+                className="flex-1 h-11 rounded-xl border border-line bg-surface hover:bg-sunken text-ink-2 text-xs font-semibold transition-colors flex items-center justify-center gap-1.5"
               >
                 <RefreshCw size={13} /> Retry Now
               </button>
@@ -672,12 +774,11 @@ export function POSTopBar() {
 
             <button
               onClick={() => setShowForcePin(true)}
-              className="w-full h-9 rounded-xl bg-transparent text-rose-600 hover:bg-rose-50 text-[11px] font-semibold transition-colors flex items-center justify-center gap-1.5"
+              className="w-full h-11 rounded-xl bg-transparent text-danger hover:bg-danger/10 text-[11px] font-semibold transition-colors flex items-center justify-center gap-1.5"
             >
               <ShieldAlert size={13} /> Force Sign Out (Manager PIN)
             </button>
-          </div>
-        </div>
+        </Modal>
       )}
 
       {showForcePin && (
@@ -697,21 +798,20 @@ export function POSTopBar() {
 
       {/* Take Break confirm modal */}
       {showTakeBreakConfirm && (
-        <div className="fixed inset-0 z-[200] flex items-center justify-center bg-slate-950/60 backdrop-blur-xs p-4 animate-in fade-in duration-150">
-          <div className="w-full max-w-[360px] bg-white border border-slate-200 rounded-2xl p-6 shadow-2xl animate-in zoom-in-95 duration-150">
-            <div className="w-10 h-10 rounded-xl bg-amber-50 border border-amber-100 text-amber-600 flex items-center justify-center mb-4">
+<Modal isOpen label="Terminal action" className="max-w-[360px] p-5 overflow-y-auto">
+            <div className="w-10 h-11 rounded-xl bg-warn/10 border border-warn/25 text-warn flex items-center justify-center mb-4">
               <Coffee size={20} />
             </div>
             
-            <h2 className="font-bold text-slate-900 text-base mb-1">Take a Break?</h2>
-            <p className="text-slate-500 text-xs leading-relaxed mb-6">
+            <h2 className="font-bold text-ink text-base mb-1">Take a Break?</h2>
+            <p className="text-ink-3 text-xs leading-relaxed mb-6">
               You'll be locked out temporarily. Your shift stays active and all orders continue.
             </p>
 
             <div className="flex gap-2.5 w-full">
               <button
                 onClick={() => setShowTakeBreakConfirm(false)}
-                className="flex-1 h-10 rounded-xl border border-slate-200 bg-slate-50 hover:bg-slate-100 text-slate-700 text-xs font-semibold transition-colors"
+                className="flex-1 h-11 rounded-xl border border-line bg-sunken hover:bg-hover text-ink-2 text-xs font-semibold transition-colors"
               >
                 Cancel
               </button>
@@ -727,7 +827,6 @@ export function POSTopBar() {
                   // targeted a shift that was no longer OPEN. Both are wrapped
                   // in a bare try/catch below, so neither ever surfaced.
                   const sessionObj = getPosSession();
-                  const API_URL = process.env.NEXT_PUBLIC_API_URL ?? 'http://localhost:3001';
                   const shiftId = await resolveActiveShiftId(API_URL);
 
                   if (!shiftId) {
@@ -752,43 +851,24 @@ export function POSTopBar() {
                       notes: null,
                       reason: 'break',
                     };
-                    saveCartDraft(draft).catch(console.error);
+                    try { await saveCartDraft(draft); }
+                    catch { toast.error('Could not save your cart. Keep this screen open and try again.'); return; }
                   }
 
                   try {
-                    const res = await fetch(`${API_URL}/api/shifts/${shiftId}/break/start`, {
-                      method: 'POST',
-                      headers: { 'Authorization': `Bearer ${sessionObj?.token}`, 'Content-Type': 'application/json' },
-                      body: JSON.stringify({}),
-                    });
-                    if (res.ok) {
-                      const data = await res.json();
-                      setPosBreak({ breakId: data.breakId, shiftId, startedAt: data.startedAt });
-                      // Local audit-trail record — only once the server has
-                      // actually confirmed the break. This event is
-                      // auto-confirmed locally the moment it's appended
-                      // (SHIFT-lane events don't retry through the outbox),
-                      // so recording it unconditionally meant a break the
-                      // server explicitly rejected still showed up "confirmed
-                      // forever" in the local log, with nothing to ever
-                      // surface the mismatch.
-                      startBreak(shiftId).catch(console.error);
-                    } else {
-                      const body = await res.json().catch(() => ({}));
-                      toast.error(body?.error || "Couldn't start your break — it may not be recorded.");
-                    }
-                  } catch {
-                    toast.error("Couldn't reach the server — your break may not be recorded.");
+                    const saved = await startSavedBreak(shiftId);
+                    setPosBreak({ breakId: saved.id, shiftId, startedAt: saved.startedAt });
+                    router.push('/login?reason=break');
+                  } catch (error) {
+                    toast.error(error instanceof Error ? error.message : 'Could not save your break. Try again.');
                   }
-                  router.push('/login?reason=break');
                 }}
-                className="flex-1 h-10 rounded-xl bg-[#FF5722] hover:bg-orange-600 text-white text-xs font-semibold shadow-xs transition-colors"
+                className="flex-1 h-11 rounded-xl bg-brand hover:bg-brand-strong text-on-brand text-xs font-semibold shadow-xs transition-colors"
               >
                 Lock Screen
               </button>
             </div>
-          </div>
-        </div>
+        </Modal>
       )}
 
       {/* Close Shift Modal */}

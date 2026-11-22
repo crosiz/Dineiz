@@ -46,8 +46,9 @@ export async function handleOpenShift(request: FastifyRequest, reply: FastifyRep
   if (!tenantId) return reply.status(403).send({ error: 'Forbidden: your account is not assigned to a tenant.' });
   try {
     const result = await openShift(tenantId, request.user!.id, parsed.data);
+    if (result.conflict && 'idTaken' in result) return reply.status(409).send({ error: 'That shift id belongs to another shift', idTaken: true });
     if (result.conflict) return reply.status(409).send({ error: 'A shift is already open for this branch', shiftId: result.shiftId });
-    return reply.status(201).send(result.shift);
+    return reply.status('replayed' in result && result.replayed ? 200 : 201).send(result.shift);
   } catch (err: any) {
     request.log.error({ err }, 'Failed to open shift');
     return reply.status(500).send({ error: 'Failed to open shift', details: process.env.NODE_ENV !== 'production' ? err?.message : undefined });
@@ -169,7 +170,9 @@ export async function handleStartBreak(request: FastifyRequest, reply: FastifyRe
 
 export async function handleEndBreak(request: FastifyRequest, reply: FastifyReply) {
   const { id } = request.params as { id: string };
-  const result = await endBreak(request.user!.tenantId!, id, request.user!.id);
+  const raw = (request.body as { endedAt?: unknown } | undefined)?.endedAt;
+  const endedAt = typeof raw === 'string' ? new Date(raw) : undefined;
+  const result = await endBreak(request.user!.tenantId!, id, request.user!.id, endedAt);
   if ('error' in result && result.error === 'Shift not found') return reply.status(404).send(result);
   return result;
 }

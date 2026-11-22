@@ -1,4 +1,5 @@
 import { FastifyRequest, FastifyReply } from 'fastify';
+import { enqueueCustomWebhookEvent } from '../../lib/webhooks';
 import {
   getFullMenu,
   getCategoriesForTenant,
@@ -13,6 +14,7 @@ import {
   deleteItem,
   toggleItemAvailability,
   bulkToggleItemAvailability,
+  updateItemBranchConfig,
   toggleCategoryAvailability,
   getVariationsForItem,
   createVariation,
@@ -33,7 +35,7 @@ import {
 
 export async function handleGetCategories(request: FastifyRequest, reply: FastifyReply) {
   const { branchId } = request.query as any;
-  return getCategoriesForTenant(request.user!.tenantId!, branchId);
+  return getCategoriesForTenant(request.user!.tenantId!, (request as any).scopedBranchId || branchId);
 }
 
 export async function handleCreateCategory(request: FastifyRequest, reply: FastifyReply) {
@@ -72,12 +74,14 @@ export async function handleGetItems(request: FastifyRequest, reply: FastifyRepl
   if (isAvailable !== undefined) avail = isAvailable === 'true' || isAvailable === true;
   if (availability === 'available') avail = true;
   if (availability === 'unavailable') avail = false;
-  return getItemsForTenant(request.user!.tenantId!, { categoryId, search, isAvailable: avail, branchId });
+  const scopedBranchId = (request as any).scopedBranchId || branchId;
+  return getItemsForTenant(request.user!.tenantId!, { categoryId, search, isAvailable: avail, branchId: scopedBranchId });
 }
 
 export async function handleGetItem(request: FastifyRequest, reply: FastifyReply) {
   const { id } = request.params as any;
-  const item = await getItemById(request.user!.tenantId!, id);
+  const { branchId } = request.query as any;
+  const item = await getItemById(request.user!.tenantId!, id, (request as any).scopedBranchId || branchId);
   if (!item) return reply.status(404).send({ error: 'Item not found' });
   return item;
 }
@@ -89,21 +93,38 @@ export async function handleCreateItem(request: FastifyRequest, reply: FastifyRe
 
 export async function handleUpdateItem(request: FastifyRequest, reply: FastifyReply) {
   const { id } = request.params as any;
-  return updateItem(request.user!.tenantId!, id, request.body as any);
+  const tenantId = request.user!.tenantId!;
+  const item = await updateItem(tenantId, id, request.body as any);
+  enqueueCustomWebhookEvent({ tenantId, event: 'menu.item_updated', payload: item }).catch(() => {});
+  return item;
 }
 
 export async function handleDeleteItem(request: FastifyRequest, reply: FastifyReply) {
   const { id } = request.params as any;
-  await deleteItem(request.user!.tenantId!, id);
-  return { success: true };
+  try {
+    await deleteItem(request.user!.tenantId!, id);
+    return { success: true };
+  } catch (err: any) {
+    if (err.isConflict) {
+      // apiFetch (dashboard) reads body.error as the human-readable message — every
+      // other handler in this codebase follows that convention, so a separate
+      // 'CONFLICT' code here would silently swallow the real reason on the client.
+      return reply.status(409).send({ error: err.message });
+    }
+    throw err;
+  }
 }
 
 export async function handleToggleAvailability(request: FastifyRequest, reply: FastifyReply) {
   const { id } = request.params as any;
   const { isAvailable, branchId } = request.body as any;
   const user = request.user!;
-  // BRANCH_MANAGER can only toggle — validated in route (requireRole includes BRANCH_MANAGER)
-  return toggleItemAvailability(user.tenantId!, id, isAvailable, branchId || user.branchId || undefined);
+  // BRANCH_MANAGER can only toggle for their own branch — this must win over
+  // whatever branchId the client sends, the same convention every other
+  // branch-scoped write in this codebase follows (a manager who edited the
+  // request body could otherwise flip availability on a branch they don't run).
+  const scopedBranchId = (request as any).scopedBranchId || branchId || user.branchId || undefined;
+  return toggleItemAvailability(user.tenantId!, id, isAvailable, scopedBranchId);
 }
 
 export async function handleBulkToggleAvailability(request: FastifyRequest, reply: FastifyReply) {
@@ -112,7 +133,23 @@ export async function handleBulkToggleAvailability(request: FastifyRequest, repl
   if (!Array.isArray(itemIds) || itemIds.length === 0) {
     return reply.status(400).send({ error: 'itemIds is required' });
   }
-  return bulkToggleItemAvailability(user.tenantId!, itemIds, isAvailable, branchId || user.branchId || undefined);
+  const scopedBranchId = (request as any).scopedBranchId || branchId || user.branchId || undefined;
+  return bulkToggleItemAvailability(user.tenantId!, itemIds, isAvailable, scopedBranchId);
+}
+
+export async function handleUpdateItemBranchConfig(request: FastifyRequest, reply: FastifyReply) {
+  const { id } = request.params as any;
+  const { branchId, isAvailable, overridePrice } = request.body as any;
+  const user = request.user!;
+  try {
+    return await updateItemBranchConfig(user.tenantId!, id, {
+      branchId: (request as any).scopedBranchId || branchId || user.branchId || undefined,
+      isAvailable,
+      overridePrice,
+    });
+  } catch (err: any) {
+    return reply.status(err.statusCode ?? 400).send({ error: err.message || 'Failed to update branch pricing' });
+  }
 }
 
 // ─── Image ───────────────────────────────────────────────────────────────────
@@ -206,14 +243,25 @@ export async function handleBulkUpload(request: FastifyRequest, reply: FastifyRe
   const data = await request.file();
   if (!data) return reply.status(400).send({ error: 'No CSV file uploaded' });
   const buffer = await data.toBuffer();
+
+  // Non-file multipart fields ride alongside the upload. The client sends
+  // `branchId` and `mode` before the file part so they're parsed by now.
+  const field = (name: string): string | undefined => {
+    const f: any = (data.fields as any)?.[name];
+    const v = Array.isArray(f) ? f[0]?.value : f?.value;
+    return typeof v === 'string' && v.trim() !== '' ? v.trim() : undefined;
+  };
+  const branchId = field('branchId') ?? request.user?.branchId ?? undefined;
+  const mode = field('mode') === 'upsert' ? 'upsert' : 'insert';
+
   try {
-    const result = await bulkUploadMenu(request.user!.tenantId!, buffer);
+    const result = await bulkUploadMenu(request.user!.tenantId!, buffer, { branchId, mode });
     return reply.status(201).send(result);
   } catch (err: any) {
     if (err.details) return reply.status(400).send({ error: err.message, details: err.details });
     if (err.errors) return reply.status(400).send({ error: err.message, errors: err.errors });
     request.log.error(err);
-    return reply.status(500).send({ error: 'Database transaction failed', details: err.message });
+    return reply.status(500).send({ error: 'Import failed', details: err.message });
   }
 }
 
@@ -222,5 +270,6 @@ export async function handleBulkUpload(request: FastifyRequest, reply: FastifyRe
 export async function handlePublishMenu(request: FastifyRequest, reply: FastifyReply) {
   const tenantId = request.user!.tenantId!;
   const result = await publishMenu(tenantId, request.body as any);
+  enqueueCustomWebhookEvent({ tenantId, event: 'menu.published', payload: result }).catch(() => {});
   return result;
 }

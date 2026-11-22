@@ -1,8 +1,8 @@
 'use client';
 
-import { useEffect, useState } from 'react';
 import { useRouter } from 'next/navigation';
-import { getUnsyncedSummary, type UnsyncedSummary } from '@/lib/core/outbox';
+import { type UnsyncedSummary } from '@/lib/core/outbox';
+import { useSyncSummary } from '@/hooks/useSyncSummary';
 
 // Always-visible read on whether this terminal's events are reaching the
 // server. Green = nothing queued. Amber = N in flight, still moving. Red =
@@ -12,6 +12,16 @@ type Health = 'ok' | 'syncing' | 'stuck';
 
 function classify(s: UnsyncedSummary | null): { health: Health; label: string; detail: string } {
   if (!s) return { health: 'ok', label: 'Sync', detail: 'Checking…' };
+  // A terminal with no API address can never sync anything. That used to be
+  // invisible: the queue simply never moved. Say it plainly, in the one place
+  // an operator already looks when something isn't saving.
+  if (s.apiUnconfigured) {
+    return {
+      health: 'stuck',
+      label: 'Not connected',
+      detail: 'This terminal has no server address set up — nothing is saving. Ask your manager to re-link it.',
+    };
+  }
   if (s.poisoned > 0 || s.abandoned > 0) {
     const n = s.poisoned + s.abandoned;
     return { health: 'stuck', label: `${n} to review`, detail: `${n} change${n === 1 ? '' : 's'} the server rejected — needs a manager` };
@@ -20,22 +30,16 @@ function classify(s: UnsyncedSummary | null): { health: Health; label: string; d
     return { health: 'stuck', label: 'Sync stuck', detail: s.circuitOpen ? 'Can’t reach the server — retrying' : `${s.count} change${s.count === 1 ? '' : 's'} not moving` };
   }
   if (s.count > 0) {
-    return { health: 'syncing', label: `${s.count}`, detail: `${s.count} change${s.count === 1 ? '' : 's'} syncing` };
+    return { health: 'syncing', label: `Sending ${s.count}`, detail: `${s.count} change${s.count === 1 ? '' : 's'} on the way to the server` };
   }
   return { health: 'ok', label: 'Synced', detail: `All ${s.confirmedToday} change${s.confirmedToday === 1 ? '' : 's'} today are saved` };
 }
 
 export function SyncHealthDot() {
   const router = useRouter();
-  const [summary, setSummary] = useState<UnsyncedSummary | null>(null);
-
-  useEffect(() => {
-    let alive = true;
-    const tick = () => getUnsyncedSummary().then((s) => { if (alive) setSummary(s); }).catch(() => {});
-    tick();
-    const h = setInterval(tick, 4000);
-    return () => { alive = false; clearInterval(h); };
-  }, []);
+  // Shared with Home's own indicator — they used to run two identical 4s
+  // IndexedDB polls side by side and could disagree while out of phase.
+  const summary = useSyncSummary();
 
   const { health, label, detail } = classify(summary);
 

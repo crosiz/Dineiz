@@ -4,8 +4,8 @@ export const CustomerCreateSchema = z.object({
   name: z.string().min(1),
   phone: z.preprocess((val) => val === '' ? undefined : val, z.string().nullable().optional()),
   email: z.preprocess((val) => val === '' ? undefined : val, z.string().email().nullable().optional()),
-  birthday: z.preprocess((val) => val === '' ? undefined : val, z.string().datetime().nullable().optional()),
-  anniversary: z.preprocess((val) => val === '' ? undefined : val, z.string().datetime().nullable().optional()),
+  birthDate: z.preprocess((val) => val === '' ? undefined : val, z.coerce.date().nullable().optional()),
+  anniversary: z.preprocess((val) => val === '' ? undefined : val, z.coerce.date().nullable().optional()),
   notes: z.preprocess((val) => val === '' ? undefined : val, z.string().nullable().optional()),
   tags: z.array(z.string()).optional(),
   preferredPaymentMethod: z.preprocess((val) => val === '' ? undefined : val, z.string().nullable().optional()),
@@ -19,6 +19,7 @@ export const CustomerQuerySchema = z.object({
   limit: z.coerce.number().int().min(1).max(100).default(50),
   search: z.string().optional(),
   segment: z.string().optional(),
+  branchId: z.string().optional(),
   sortBy: z.enum(['totalSpend', 'lastVisitAt', 'totalOrders', 'createdAt']).default('totalSpend'),
   sortOrder: z.enum(['asc', 'desc']).default('desc'),
 }).passthrough();

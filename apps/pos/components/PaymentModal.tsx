@@ -1,13 +1,19 @@
 'use client';
 
-import { useState, useEffect, useMemo } from 'react';
+import { Modal } from '@/components/ui/Modal';
+import { useState, useEffect, useMemo, useRef } from 'react';
 import { toast } from 'sonner';
 import { useCartStore } from '@/lib/store';
 import { useBrandingStore } from '@/lib/branding-store';
 import { getToken } from '@/lib/pos-session';
 import { useViews, resolveLocalOrderId } from '@/lib/core/views';
 import { ReceiptView, type ReceiptData } from '@/components/ReceiptView';
+import { OrderTypeBadge } from '@/components/OrderStatusBadge';
 import { formatPKR } from '@/lib/utils';
+import { API_URL } from '@/lib/api';
+import { resolveTaxConfig, isCardMethod, roundMoney } from '@/lib/pricing';
+import { Banknote, Check, CheckCircle2, CreditCard, Delete, Loader2, Lock, MessageSquare, Printer, QrCode, Split, X } from 'lucide-react';
+import { ServiceIllustration } from '@/components/ServiceIllustration';
 
 type PaymentMethod = 'CASH' | 'CARD' | 'JAZZCASH' | 'EASYPAISA' | 'SPLIT';
 
@@ -33,6 +39,14 @@ interface PaymentModalProps {
   tableLabel?: string;
   tableId?: string;
   customerId?: string | null;
+  /** False when this order has never reached the kitchen — no
+   * ORDER_SENT_TO_KITCHEN event has ever fired for it (a brand-new "Charge"
+   * that skips Send to Kitchen, or a still-PENDING order paid directly
+   * because the tenant's "require Mark Ready" setting is off). The moment
+   * payment succeeds, a KOT prints alongside the receipt so the kitchen
+   * still gets a ticket. Defaults to true (assume already sent) so call
+   * sites that don't pass it keep today's behaviour. */
+  sentToKitchen?: boolean;
   onSuccess: (orderId: string, method: string, amountPaid: number, change: number) => void;
 }
 
@@ -47,6 +61,7 @@ export default function PaymentModal({
   tableLabel,
   tableId,
   customerId,
+  sentToKitchen = true,
   onSuccess,
 }: PaymentModalProps) {
   const cart = useCartStore((s) => s.cart);
@@ -110,22 +125,21 @@ export default function PaymentModal({
   // ── Dual Tax Reactive Logic ──
   const branding = useBrandingStore(s => s.branding);
 
-  const getTaxRate = (paymentMethod: string): number => {
-    switch (paymentMethod) {
-      case 'CASH': return branding.cashTaxRate ?? 5;
-      case 'CARD':
-      case 'JAZZCASH':
-      case 'EASYPAISA': return branding.cardTaxRate ?? 17;
-      default: return branding.cashTaxRate ?? 5;
-    }
-  };
-
-  const getTaxLabel = (paymentMethod: string): string => {
-    switch (paymentMethod) {
-      case 'CASH': return branding.cashTaxLabel ?? 'GST (Cash)';
-      default: return branding.cardTaxLabel ?? 'GST (Card/Digital)';
-    }
-  };
+  // Configuration comes from lib/pricing.ts's resolver, not from a local
+  // reading of `branding` — this file had its own copy of the rate/label
+  // lookup with its own defaults, and it read only the top level of the
+  // branding blob, so a rate delivered under `branding.pos.*` silently became
+  // the hardcoded 5%/17%. It also ignored `taxRoundingMethod` entirely, while
+  // the server (order.service.ts's applyRounding) honours it — so a tenant on
+  // FLOOR/CEIL had the client and server disagree by a rupee on every bill.
+  //
+  // Rates are kept as PERCENTS in this component (it displays "(5%)" and
+  // divides by 100 in several places); the resolver returns decimals.
+  const taxCfg = useMemo(() => resolveTaxConfig(branding), [branding]);
+  const getTaxRate = (paymentMethod: string): number =>
+    (isCardMethod(paymentMethod) ? taxCfg.cardTaxRate : taxCfg.cashTaxRate) * 100;
+  const getTaxLabel = (paymentMethod: string): string =>
+    isCardMethod(paymentMethod) ? taxCfg.cardTaxLabel : taxCfg.cashTaxLabel;
 
   const [activeMethod, setActiveMethod] = useState<PaymentMethod>('CASH');
   const [amountEntered, setAmountEntered] = useState<string>('');
@@ -171,7 +185,7 @@ export default function PaymentModal({
 
   // Recalculate everything reactively
   const isCash = activeMethod === 'CASH';
-  const taxEnabled = isCash ? branding.cashTaxEnabled !== false : branding.cardTaxEnabled !== false;
+  const taxEnabled = isCardMethod(activeMethod) ? taxCfg.cardTaxEnabled : taxCfg.cashTaxEnabled;
   const taxRate = taxEnabled ? getTaxRate(activeMethod) : 0;
 
   // What we can bill from the visible lines:
@@ -215,9 +229,12 @@ export default function PaymentModal({
   }
 
   const taxableSubtotal = Math.max(0, subtotal - discountAmount - loyaltyDiscount);
+  // roundMoney, not Math.round — the server applies the tenant's configured
+  // taxRoundingMethod (order.service.ts's applyRounding) and this side ignored
+  // it, so FLOOR/CEIL tenants saw the client and server differ by a rupee.
   const taxAmount = itemsTrustworthy
-    ? Math.round(taxableSubtotal * (taxRate / 100))
-    : Math.max(0, fallbackTax - Math.round((discountAmount + loyaltyDiscount) * (taxRate / 100)));
+    ? roundMoney(taxableSubtotal * (taxRate / 100), taxCfg.taxRoundingMethod)
+    : Math.max(0, fallbackTax - roundMoney((discountAmount + loyaltyDiscount) * (taxRate / 100), taxCfg.taxRoundingMethod));
   const taxLabel = taxEnabled ? `${getTaxLabel(activeMethod)} (${taxRate}%)` : 'Tax Disabled';
 
   // When we're billing from the known gross `orderTotal` (items not trustworthy),
@@ -235,6 +252,7 @@ export default function PaymentModal({
     : parseFloat(((dynamicTotal * tipPercent) / 100).toFixed(2));
   const totalWithTip = dynamicTotal + tipAmount;
 
+  const paymentInFlight = useRef(false);
   const [isProcessing, setIsProcessing] = useState(false);
   const [showSuccess, setShowSuccess] = useState(false);
   // What was actually charged when payment succeeded — captured once so the
@@ -243,7 +261,6 @@ export default function PaymentModal({
   const [finalPaymentInfo, setFinalPaymentInfo] = useState<{ method: string; tendered: number; change: number } | null>(null);
   const clearCart = useCartStore((s) => s.clearCart);
 
-  const API_URL = process.env.NEXT_PUBLIC_API_URL ?? 'http://localhost:3001';
 
   const cashNum = parseFloat(amountEntered) || 0;
   const changeDue = Math.max(0, cashNum - totalWithTip);
@@ -324,6 +341,40 @@ export default function PaymentModal({
     }
   };
 
+  // The kitchen has never seen this order (see `sentToKitchen` doc above) —
+  // print a KOT the moment payment succeeds, from the same `receiptItems`
+  // the receipt uses, so it reflects whatever was actually charged. Gated by
+  // the same auto-print-KOT preference `order/page.tsx`'s own printKOT()
+  // honours, so a tenant that's turned kitchen tickets off entirely doesn't
+  // get a surprise one here either.
+  const printKotIfNeeded = async () => {
+    if (sentToKitchen) return;
+    try {
+      let autoPrintKOT = true;
+      try {
+        const settings = JSON.parse(localStorage.getItem('pos_tenant_settings') || '{}');
+        const branchLevel = branding?.branchKotAutoPrint ?? false;
+        if (settings?.pos?.autoPrintKOT === false && !branchLevel) autoPrintKOT = false;
+      } catch {}
+      if (!autoPrintKOT) return;
+      const { printDocument } = await import('@/lib/print.service');
+      await printDocument('KOT', {
+        orderNumber: orderNumber || orderId.slice(-6),
+        tokenNumber: orderNumber || orderId.slice(-4),
+        type: useCartStore.getState().orderType || 'DINE_IN',
+        tableLabel,
+        cashierName: session.cashierName ?? undefined,
+        tenantName: branding.restaurantName || 'Dineiz',
+        branchName: session?.branchName || 'Main Branch',
+        items: receiptItems,
+        createdAt: new Date().toISOString(),
+      } as any);
+    } catch (e) {
+      console.error('KOT print failed', e);
+      toast.error('Payment collected, but the kitchen ticket failed to print — print it manually from the order.');
+    }
+  };
+
   // Captured once, right when payment succeeds and before clearCart() runs
   // — the on-screen receipt (and a reprint from it) reads this snapshot
   // rather than the live cart/discount/etc. state, which is emptied out
@@ -358,6 +409,8 @@ export default function PaymentModal({
     // Snapshot before anything below touches the cart/discount state.
     setReceiptSnapshot(buildReceiptData(methodLabel, tendered, change));
     setFinalPaymentInfo({ method: methodLabel, tendered, change });
+
+    await printKotIfNeeded();
 
     // Settings → Point of Sale → "Auto-print receipt on payment" was never
     // actually consulted here — a receipt printed on every successful
@@ -397,6 +450,7 @@ export default function PaymentModal({
   // PAYMENT_COLLECTED event below) — it has its own retry/backoff and
   // survives this modal closing, unlike the old inline fetch-then-queue.
   const submitPayment = async (payload: any) => {
+    if (paymentInFlight.current) return;
     // Never queue a PKR 0 payment — the server rejects it (422) and the order
     // silently bounces back onto the board. If we got here with no total,
     // the order's lines didn't resolve; tell the cashier to reopen it.
@@ -404,6 +458,7 @@ export default function PaymentModal({
       toast.error("Nothing to charge — this order's total came through as zero. Reopen it from Tickets.");
       return;
     }
+    paymentInFlight.current = true;
     setIsProcessing(true);
     try {
       const isCash = payload.method === 'CASH';
@@ -419,6 +474,7 @@ export default function PaymentModal({
         cashReceived: isCash ? payload.amount + (payload.change || 0) : undefined,
         change: payload.change || 0,
         taxAmount,
+        transactionRef: payload.transactionRef,
         payments: payload.method === 'SPLIT'
           ? payload.payments.map((p: any) => ({
               method: p.method,
@@ -433,8 +489,9 @@ export default function PaymentModal({
       // Paint the receipt now — this is the whole point of local-first.
       await handlePaymentSuccess(payload.method || 'SPLIT', tendered, payload.change || 0);
     } catch (e) {
-      toast.error('Payment submission failed. Please try again.');
+      toast.error(e instanceof Error ? e.message : 'Could not save payment. Check this order before trying again.');
     } finally {
+      paymentInFlight.current = false;
       setIsProcessing(false);
     }
   };
@@ -445,11 +502,13 @@ export default function PaymentModal({
       return;
     }
     if (activeMethod === 'CASH') {
+      if (!isCashValid) return;
       submitPayment({ method: 'CASH', amount: totalWithTip, change: changeDue, tip: tipAmount });
     } else if (activeMethod === 'CARD') {
       if (!authCode) { toast.error('Enter the authorization code from the card terminal.'); return; }
       submitPayment({ method: 'CARD', amount: totalWithTip, transactionRef: authCode, tip: tipAmount });
     } else if (activeMethod === 'SPLIT') {
+      if (!isSplitValid) return;
       submitPayment({
         method: 'SPLIT',
         payments: [
@@ -473,14 +532,19 @@ export default function PaymentModal({
 
   if (!isOpen) return null;
 
+  const orderLabel = `#${orderNumber || orderId.slice(-6)}`;
+  const changeText = finalPaymentInfo?.method === 'CASH' && finalPaymentInfo.change > 0
+    ? `Give ${formatPKR(Math.round(finalPaymentInfo.change))} change`
+    : 'The order is complete.';
+
   if (showSuccess && receiptSnapshot) {
     return (
-      <div className="fixed inset-0 bg-[#F8FAFC] flex flex-col items-center z-[60] animate-in fade-in duration-300 overflow-y-auto py-8 px-4">
-        <div className="w-20 h-20 bg-[#E9F7F0] border-2 border-[#10B981] rounded-full flex items-center justify-center mb-4 shrink-0 animate-in zoom-in-95 duration-500">
-          <span className="material-symbols-outlined text-[#10B981] text-[40px] font-bold">check</span>
-        </div>
-        <h2 className="text-2xl font-bold text-[#0F172A] mb-1">Payment Successful</h2>
-        <p className="text-[#64748B] mb-6">{finalPaymentInfo?.method === 'CASH' && finalPaymentInfo.change > 0 ? `Give ${finalPaymentInfo.change.toFixed(0)} change` : 'Order completed'}</p>
+      <Modal isOpen label="Payment received" onClose={handleDone} className="max-w-[560px]"><div className="flex flex-col items-center overflow-y-auto py-8 px-4">
+        <ServiceIllustration kind="payment" className="w-44 h-[140px] mb-3 shrink-0" />
+        <h2 className="text-[24px] font-bold text-ink">Payment received</h2>
+        <p className={`mt-1 mb-6 text-[16px] ${finalPaymentInfo?.method === 'CASH' && (finalPaymentInfo?.change ?? 0) > 0 ? 'font-semibold text-ink' : 'text-ink-3'}`}>
+          {changeText}
+        </p>
 
         <ReceiptView data={receiptSnapshot} />
 
@@ -489,365 +553,399 @@ export default function PaymentModal({
             <button
               onClick={() => handlePrintReceipt(finalPaymentInfo?.method || receiptSnapshot.paymentMethod, finalPaymentInfo?.tendered || 0, finalPaymentInfo?.change || 0)}
               disabled={isPrinting}
-              className="flex-1 h-[52px] rounded-xl border border-[#CBD5E1] bg-white text-[#0F172A] font-bold flex items-center justify-center gap-2 hover:bg-[#F1F5F9] transition-all disabled:opacity-50"
+              className="flex-1 h-[52px] rounded-xl border border-line-strong bg-surface text-ink text-[15px] font-bold flex items-center justify-center gap-2 hover:bg-sunken disabled:opacity-50"
             >
-              <span className="material-symbols-outlined">{isPrinting ? 'hourglass_top' : 'print'}</span>
-              {isPrinting ? 'Printing…' : 'Print Receipt'}
+              {isPrinting ? <Loader2 className="animate-spin w-5 h-5" /> : <Printer className="w-5 h-5" />}
+              {isPrinting ? 'Printing…' : 'Print receipt'}
             </button>
             {customerPhone && (
               <a
                 href={`https://wa.me/${customerPhone.replace(/\D/g, '')}?text=${encodeURIComponent(`Thanks for your order! Your receipt total was PKR ${Math.round(receiptSnapshot.total).toLocaleString()}.`)}`}
                 target="_blank"
                 rel="noopener noreferrer"
-                className="flex-1 h-[52px] rounded-xl bg-[#0F7A55] text-white font-bold flex items-center justify-center gap-2 hover:brightness-105 transition-all"
+                className="flex-1 h-[52px] rounded-xl bg-ok text-white text-[15px] font-bold flex items-center justify-center gap-2 hover:brightness-105"
               >
-                <span className="material-symbols-outlined">chat</span>
-                Message Customer
+                <MessageSquare className="w-5 h-5" />
+                Message
               </a>
             )}
           </div>
           <button
             onClick={handleDone}
-            className="w-full h-[52px] rounded-xl bg-[var(--pos-primary,#F59E0B)] text-white font-bold flex items-center justify-center gap-2 hover:brightness-105 active:scale-[0.98] transition-all shadow-md"
+            className="w-full h-[52px] rounded-xl bg-brand text-on-brand text-[16px] font-bold hover:bg-brand-strong active:scale-[0.98] transition-all shadow-md"
           >
             Done
           </button>
         </div>
-      </div>
+      </div></Modal>
     );
   }
 
-  // z-[110]: OrderDetailsModal renders this as its own child at that same
-  // z-[100] in one of its call sites — "worked" only because this happens
-  // to be a later DOM sibling, no real stacking guarantee. 110 matches the
-  // tier that parent already uses for its other nested overlays.
+  const unconfigured = UNCONFIGURED_METHODS.includes(activeMethod);
+  const confirmDisabled =
+    totalWithTip <= 0 || isProcessing || unconfigured ||
+    (activeMethod === 'CASH' && !isCashValid) ||
+    (activeMethod === 'SPLIT' && !isSplitValid);
+  // The button says what it will do, or what's missing — never just "Confirm".
+  const confirmLabel = isProcessing
+    ? 'Processing…'
+    : unconfigured
+      ? 'Not connected'
+      : activeMethod === 'CASH'
+        ? (isCashValid
+            ? `Collect ${formatPKR(totalWithTip)}${changeDue > 0 ? ` · change ${formatPKR(Math.round(changeDue))}` : ''}`
+            : `Enter at least ${formatPKR(totalWithTip)}`)
+        : activeMethod === 'SPLIT'
+          ? (isSplitValid ? `Collect ${formatPKR(totalWithTip)}` : 'Split must add up to the total')
+          : `Charge ${formatPKR(totalWithTip)} to card`;
+
+  const quick = [500, 1000, 2000, 5000];
+  const keyCls = 'h-16 rounded-2xl bg-surface border border-line-strong text-ink text-[22px] font-bold tabular-nums shadow-xs hover:bg-sunken active:scale-[0.97] transition';
+  const segCls = (active: boolean) =>
+    `h-11 rounded-lg text-[13px] font-semibold flex items-center justify-center gap-1.5 transition-colors ${
+      active ? 'bg-surface text-ink shadow-[0_1px_2px_rgba(15,23,42,0.08)]' : 'text-ink-3 hover:text-ink'
+    }`;
+  const tileCls = (active: boolean, locked: boolean) =>
+    `relative flex flex-col items-center justify-center gap-1.5 py-3 px-2 rounded-2xl border transition-all shadow-xs ${
+      active ? 'border-brand bg-brand/10 text-brand' : 'border-line-strong bg-surface hover:border-brand/60 hover:bg-sunken text-ink'
+    } ${locked ? 'opacity-60' : ''}`;
+  const tipCls = (active: boolean) =>
+    `h-12 rounded-xl border text-[14px] font-bold transition-all shadow-xs ${
+      active ? 'border-brand bg-brand/10 text-brand' : 'border-line-strong bg-surface hover:border-brand/60 text-ink'
+    }`;
+
   return (
-    <div className="fixed inset-0 bg-black/60 z-[110] flex flex-col justify-end">
-      {/* Click outside to close */}
-      <div className="absolute inset-0 z-0" onClick={onClose}></div>
-
-      {/* MAIN CHECKOUT OVERLAY */}
-      <div className="relative h-[95vh] bg-white rounded-t-3xl shadow-2xl flex flex-col slide-up z-10 font-body-md text-[#0F172A] overflow-hidden border-t border-[#E2E8F0]">
-
-        {/* Drag Handle & Header */}
-        <div className="w-full flex flex-col items-center pt-3 pb-4 px-6 shrink-0 relative z-10 bg-[#F8FAFC] border-b border-[#E2E8F0]">
-          <div className="w-12 h-1.5 bg-[#CBD5E1] rounded-full mb-4"></div>
-          <div className="w-full flex justify-between items-start">
-            <div className="flex flex-col">
-              <h1 className="font-headline-md text-[22px] leading-tight text-[#0F172A] font-bold">Checkout</h1>
-              <p className="text-body-sm text-[#64748B] font-medium mt-0.5">
-                {tableLabel ? `Table ${tableLabel}` : 'Takeaway'} · #{orderId.slice(-6)}
-              </p>
+    <Modal isOpen onClose={isProcessing ? undefined : onClose} label={`Charge order ${orderLabel}`} sheetOnMobile className="md:max-w-[1040px] h-[95dvh] md:h-[min(820px,calc(100dvh-32px))]">
+        {/* Header + close live outside the scroll region so they stay put,
+            matching the shared Modal idiom (pinned header/footer, one
+            scrolling body). On mobile the bill and payment method both
+            scroll together as ONE region below; only at md+ do they split
+            into two independently-scrolling columns — nesting an
+            always-on scroller inside another was what made this feel
+            cramped and "busy" on a phone. */}
+        <div className="flex items-start justify-between gap-3 px-5 pt-5 pb-3 md:hidden shrink-0">
+          <div className="min-w-0">
+            <h1 className="text-[22px] font-bold text-ink leading-tight">Charge</h1>
+            <div className="mt-1 flex items-center gap-2 text-[13px] text-ink-3">
+              <span className="tabular-nums whitespace-nowrap">{orderLabel}</span>
+              <OrderTypeBadge type={tableLabel ? 'DINE_IN' : (useCartStore.getState().orderType || 'TAKEAWAY')} tableLabel={tableLabel} size="sm" />
             </div>
-            <button className="w-10 h-10 flex items-center justify-center rounded-full bg-[#F1F5F9] text-[#64748B] hover:bg-[#E2E8F0] hover:text-[#0F172A] transition-all" onClick={onClose}>
-              <span className="material-symbols-outlined">close</span>
-            </button>
           </div>
+          <button
+            onClick={onClose}
+            aria-label="Close"
+            className="w-11 h-11 grid place-items-center rounded-full bg-sunken text-ink-3 hover:bg-hover hover:text-ink shrink-0"
+          >
+            <X className="w-5 h-5" />
+          </button>
         </div>
 
-        {/* Content Body */}
-        <div className="flex flex-1 overflow-hidden relative z-10 bg-white">
-          {/* Left Panel: Order Summary & Totals */}
-          <div className="w-full md:w-[400px] flex flex-col px-6 py-6 overflow-y-auto custom-scrollbar border-r border-[#E2E8F0] bg-[#F8FAFC]">
-            
-            {/* Loyalty Block */}
-            {loyaltyProfile && loyaltySettings && loyaltySettings.isActive && (
-              <div className="mb-4 bg-[#FF5722]/5 border border-[#FF5722]/20 rounded-xl p-4 flex justify-between items-center">
-                <div>
-                  <h4 className="font-bold text-[#FF5722] text-sm">Loyalty Points</h4>
-                  <p className="text-xs text-[#FF5722]/80 font-medium">Available: {loyaltyProfile.loyaltyPoints}</p>
-                </div>
-                <div className="flex items-center gap-3">
-                  <span className="text-xs font-bold text-gray-700">Use Points</span>
-                  <button 
-                    onClick={() => setUseLoyaltyPoints(!useLoyaltyPoints)}
-                    className={`w-12 h-6 rounded-full relative transition-colors ${useLoyaltyPoints ? 'bg-[#FF5722]' : 'bg-gray-300'}`}
-                  >
-                    <div className={`absolute top-1 left-1 bg-white w-4 h-4 rounded-full transition-transform ${useLoyaltyPoints ? 'translate-x-6' : ''}`}></div>
-                  </button>
+        <div className="flex flex-col md:flex-row flex-1 min-h-0 overflow-y-auto md:overflow-hidden">
+          {/* ── The bill ─────────────────────────────────────────────────── */}
+          <aside className="md:w-[380px] shrink-0 flex flex-col bg-canvas border-b md:border-b-0 md:border-r border-line md:overflow-y-auto">
+            <header className="hidden md:flex px-5 pt-5 pb-3 items-start justify-between gap-3">
+              <div className="min-w-0">
+                <h1 className="text-[22px] font-bold text-ink leading-tight">Charge</h1>
+                <div className="mt-1 flex items-center gap-2 text-[13px] text-ink-3">
+                  <span className="tabular-nums whitespace-nowrap">{orderLabel}</span>
+                  <OrderTypeBadge type={tableLabel ? 'DINE_IN' : (useCartStore.getState().orderType || 'TAKEAWAY')} tableLabel={tableLabel} size="sm" />
                 </div>
               </div>
-            )}
+            </header>
 
-            {/* Order Items Summary */}
-            <div className="mb-8">
-              <div className="flex items-center justify-between mb-4">
-                <h2 className="font-headline-sm text-xs tracking-widest uppercase text-[#64748B] font-bold">Order Summary</h2>
-              </div>
-              <ul className="space-y-4">
-                {displayItems.map((c: any, i: number) => (
-                  <li key={i} className="flex justify-between items-start">
-                    <div className="flex gap-3">
-                      <span className="font-bold text-[#D97706] min-w-[20px]">{c.quantity}×</span>
-                      <div>
-                        <p className="font-bold text-sm text-[#0F172A]">{c.name || c.item?.name || c.itemName || 'Item'}</p>
-                        {(c.selectedVariation || c.options?.variation || c.selectedAddOns?.length > 0 || c.options?.addOns?.length > 0) && (
-                          <p className="text-xs text-[#64748B] italic mt-0.5">
-                            {c.selectedVariation?.name || c.options?.variation?.name}
-                            {((c.selectedAddOns?.length > 0 || c.options?.addOns?.length > 0) && (c.selectedVariation || c.options?.variation)) ? ', ' : ''}
-                            {(c.selectedAddOns || c.options?.addOns || []).map((a: any) => a.name).join(', ')}
-                          </p>
-                        )}
-                      </div>
-                    </div>
-                    <span className="font-bold text-sm text-[#0F172A] whitespace-nowrap ml-2">
-                      {formatPKR(c.subtotal || (c.unitPrice * c.quantity) || 0)}
-                    </span>
-                  </li>
-                ))}
-              </ul>
-            </div>
-
-            {/* Totals Block */}
-            <div className="mt-auto space-y-3 pt-6 border-t border-[#E2E8F0]">
-              <div className="flex justify-between text-body-md font-medium">
-                <span className="text-[#64748B]">Subtotal</span>
-                <span className="text-[#0F172A] font-semibold">{formatPKR(subtotal)}</span>
-              </div>
-              {discountAmount > 0 && (
-                <div className="flex justify-between text-sm text-red-500 font-medium">
-                  <span>Discount</span>
-                  <span>−{formatPKR(discountAmount)}</span>
-                </div>
-              )}
-              {loyaltyDiscount > 0 && (
-                <div className="flex justify-between text-sm text-[#FF5722] font-bold">
-                  <span>Loyalty Discount (-{redeemedPoints} pts)</span>
-                  <span>−{formatPKR(loyaltyDiscount)}</span>
-                </div>
-              )}
-              <div className="flex justify-between text-sm font-medium">
-                <span className="text-[#64748B]">{taxLabel}</span>
-                <span className="text-[#0F172A] font-semibold">{formatPKR(taxAmount)}</span>
-              </div>
-              {tipAmount > 0 && (
-                <div className="flex justify-between text-body-md font-medium text-emerald-600">
-                  <span className="text-[#64748B]">Tip</span>
-                  <span className="font-semibold">+{formatPKR(tipAmount)}</span>
-                </div>
-              )}
-              <div className="flex justify-between items-end pt-4 border-t border-[#E2E8F0]">
-                <span className="font-headline-sm text-lg font-bold text-[#0F172A]">Total Due</span>
-                <span className="font-clash text-[32px] text-[#D97706] leading-none font-bold">{formatPKR(totalWithTip)}</span>
-              </div>
-            </div>
-
-            {/* Tip Selector */}
-            <div className="mt-8 pb-8">
-              <h2 className="font-headline-sm text-xs tracking-widest uppercase text-[#64748B] mb-4 font-bold">Add Tip</h2>
-              {showCustomTip ? (
-                <div className="flex gap-2 items-center">
-                  <div className="flex items-center gap-2 flex-1 relative">
-                    <span className="absolute left-4 font-bold text-[#64748B]">PKR</span>
-                    <input
-                      type="number"
-                      value={customTip}
-                      onChange={e => setCustomTip(e.target.value)}
-                      placeholder="0"
-                      className="w-full pl-14 pr-4 py-3 bg-white border border-[#CBD5E1] rounded-xl outline-none focus:border-[var(--pos-primary,#F59E0B)] text-[#0F172A] font-bold"
-                      autoFocus
-                    />
-                  </div>
-                  <button
-                    onClick={() => { setShowCustomTip(false); setCustomTip(''); setTipPercent(0); }}
-                    className="py-3 px-6 min-w-[80px] border border-rose-200 bg-rose-50 rounded-xl font-bold hover:bg-rose-100 text-rose-600 transition-all text-sm shadow-sm"
-                  >
-                    Clear
-                  </button>
-                </div>
-              ) : (
-                <div className="grid grid-cols-4 gap-2">
-                  {[0, 10, 15, 20].map(pct => (
-                    <button
-                      key={pct}
-                      onClick={() => setTipPercent(pct)}
-                      className={`py-3 px-2 border rounded-xl font-bold transition-all shadow-sm ${tipPercent === pct && !showCustomTip ? 'border-[var(--pos-primary,#F59E0B)] bg-amber-50 text-[#D97706]' : 'border-[#CBD5E1] bg-white hover:border-[var(--pos-primary,#F59E0B)] text-[#0F172A] hover:bg-amber-50'}`}
-                    >
-                      {pct === 0 ? 'None' : `${pct}%`}
-                    </button>
-                  ))}
-                  <button
-                    onClick={() => { setShowCustomTip(true); setTipPercent(0); }}
-                    className="py-3 px-2 border border-[#CBD5E1] bg-white rounded-xl font-bold hover:border-[var(--pos-primary,#F59E0B)] transition-all text-xs col-span-4 text-[#0F172A] hover:bg-amber-50 shadow-sm"
-                  >
-                    Custom Amount
-                  </button>
-                </div>
-              )}
-            </div>
-          </div>
-
-          {/* Right Panel: Payment Methods & Numpad */}
-          <div className="flex-1 bg-white flex flex-col p-6 overflow-y-auto custom-scrollbar">
-            <div className="grid grid-cols-5 gap-3 mb-8">
-              {[
-                { method: 'CASH' as PaymentMethod, icon: 'payments', label: 'Cash' },
-                { method: 'CARD' as PaymentMethod, icon: 'credit_card', label: 'Card' },
-                { method: 'JAZZCASH' as PaymentMethod, icon: 'qr_code_2', label: 'JazzCash' },
-                { method: 'EASYPAISA' as PaymentMethod, icon: 'qr_code_2', label: 'EasyPaisa' },
-                { method: 'SPLIT' as PaymentMethod, icon: 'call_split', label: 'Split' },
-              ].map(({ method, icon, label }) => {
-                const isUnconfigured = UNCONFIGURED_METHODS.includes(method);
+            <ul className="px-5 divide-y divide-line">
+              {displayItems.map((c: any, i: number) => {
+                const mods = [
+                  c.selectedVariation?.name || c.options?.variation?.name,
+                  ...(c.selectedAddOns || c.options?.addOns || []).map((a: any) => `+ ${a.name}`),
+                ].filter(Boolean).join(' · ');
                 return (
-                  <button
-                    key={method}
-                    onClick={() => { setActiveMethod(method); setAmountEntered(''); }}
-                    title={isUnconfigured ? `${label} isn't connected yet` : undefined}
-                    className={`relative flex flex-col items-center justify-center gap-2 p-3 rounded-2xl transition-all group border shadow-sm ${activeMethod === method ? 'border-[var(--pos-primary,#F59E0B)] bg-amber-50 text-[#D97706]' : 'border-[#CBD5E1] bg-[#F8FAFC] hover:border-[var(--pos-primary,#F59E0B)] hover:bg-[#F1F5F9] text-[#0F172A]'} ${isUnconfigured ? 'opacity-60' : ''}`}
-                  >
-                    {isUnconfigured && (
-                      <span className="absolute top-1.5 right-1.5 material-symbols-outlined text-[13px] text-[#94A3B8]">lock</span>
-                    )}
-                    <span className="material-symbols-outlined text-2xl group-hover:scale-110 transition-transform">{icon}</span>
-                    <span className="font-bold text-xs">{label}</span>
-                  </button>
+                  <li key={i} className="py-3 flex gap-3">
+                    <span className="w-6 shrink-0 text-right text-[14px] font-bold text-brand tabular-nums">{c.quantity}×</span>
+                    <div className="min-w-0 flex-1">
+                      <p className="text-[14px] font-medium text-ink truncate">{c.name || c.item?.name || c.itemName || 'Item'}</p>
+                      {mods && <p className="text-[12px] text-ink-3 italic truncate">{mods}</p>}
+                    </div>
+                    <span className="text-[14px] font-medium text-ink-2 tabular-nums shrink-0">{formatPKR(c.subtotal || (c.unitPrice * c.quantity) || 0)}</span>
+                  </li>
                 );
               })}
-            </div>
+            </ul>
 
-            {/* Cash Panel */}
-            {(activeMethod === 'CASH') && (
-              <div className="flex-1 flex flex-col md:flex-row gap-8 mt-4">
-                <div className="flex-1 flex flex-col justify-center gap-8">
-                  <div className="space-y-2">
-                    <label className="font-headline-sm text-xs tracking-widest uppercase text-[#64748B] font-bold">Cash Received</label>
-                    <div className="text-[56px] font-clash font-bold leading-tight border-b-2 border-[#E2E8F0] py-2 text-[#0F172A]">
-                      <span className="text-[#94A3B8]">PKR</span> <span>{amountEntered || '0'}</span>
-                    </div>
-                  </div>
-                  <div className="space-y-2">
-                    <label className="font-headline-sm text-xs tracking-widest uppercase text-[#64748B] font-bold">Change to Return</label>
-                    <div className={`text-[48px] font-clash font-bold leading-tight ${cashNum >= totalWithTip ? 'text-emerald-600' : 'text-[#94A3B8]'}`}>
-                      <span className="opacity-70 text-3xl">PKR</span> {Math.round(changeDue).toLocaleString('en-US')}
-                    </div>
-                  </div>
-                  <div className="flex flex-wrap gap-3 mt-4">
-                    <button onClick={() => setAmountEntered('')} className="px-6 py-3 bg-rose-50 border border-rose-200 text-rose-600 font-bold rounded-full hover:bg-rose-100 active:scale-95 transition-all shadow-sm">
-                      Clear
+            <div className="px-5 pt-2 pb-5">
+              {loyaltyProfile && loyaltySettings && loyaltySettings.isActive && (
+                <div className="mb-4 flex items-center justify-between gap-3 rounded-xl border border-brand/25 bg-brand/5 px-4 py-3">
+                  <span className="min-w-0">
+                    <span className="block text-[13.5px] font-bold text-brand">Loyalty points</span>
+                    <span className="block text-[12px] text-brand/80 font-medium tabular-nums">{loyaltyProfile.loyaltyPoints} available</span>
+                  </span>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={useLoyaltyPoints}
+                    onClick={() => setUseLoyaltyPoints(!useLoyaltyPoints)}
+                    className={`w-11 h-6 rounded-full relative transition-colors shrink-0 ${useLoyaltyPoints ? 'bg-brand' : 'bg-line-strong'}`}
+                  >
+                    <span className={`absolute top-0.5 left-0.5 w-5 h-5 rounded-full bg-white shadow transition-transform ${useLoyaltyPoints ? 'translate-x-5' : ''}`} />
+                  </button>
+                </div>
+              )}
+              <dl className="space-y-2 text-[14px]">
+                <div className="flex justify-between"><dt className="text-ink-3">Subtotal</dt><dd className="text-ink-2 font-medium tabular-nums">{formatPKR(subtotal)}</dd></div>
+                {discountAmount > 0 && (
+                  <div className="flex justify-between text-ok font-medium"><dt>Discount</dt><dd className="tabular-nums">− {formatPKR(discountAmount)}</dd></div>
+                )}
+                {loyaltyDiscount > 0 && (
+                  <div className="flex justify-between text-ok font-bold"><dt>Loyalty ({redeemedPoints} pts)</dt><dd className="tabular-nums">− {formatPKR(loyaltyDiscount)}</dd></div>
+                )}
+                <div className="flex justify-between"><dt className="text-ink-3">{taxLabel}</dt><dd className="text-ink-2 font-medium tabular-nums">{formatPKR(taxAmount)}</dd></div>
+                {tipAmount > 0 && (
+                  <div className="flex justify-between text-ok font-medium"><dt className="text-ink-3">Tip</dt><dd className="tabular-nums">+ {formatPKR(tipAmount)}</dd></div>
+                )}
+                <div className="flex justify-between items-end pt-3 mt-1 border-t border-line">
+                  <dt className="text-[16px] font-bold text-ink">Total due</dt>
+                  <dd className="text-[32px] font-bold text-brand tabular-nums tracking-tight leading-none">{formatPKR(totalWithTip)}</dd>
+                </div>
+              </dl>
+
+              {/* Tip */}
+              <div className="mt-6">
+                <p className="text-[11px] font-bold tracking-widest uppercase text-ink-3 mb-2.5">Add tip</p>
+                {showCustomTip ? (
+                  <div className="flex items-center gap-2">
+                    <label className="flex-1 h-12 px-3.5 flex items-center gap-2 rounded-xl border border-line-strong focus-within:border-brand bg-surface">
+                      <span className="text-[12.5px] font-bold text-ink-3">PKR</span>
+                      <input
+                        type="number"
+                        value={customTip}
+                        onChange={(e) => setCustomTip(e.target.value)}
+                        placeholder="0"
+                        className="w-full bg-transparent outline-none focus:shadow-none text-[16px] font-bold text-ink tabular-nums"
+                        autoFocus
+                      />
+                    </label>
+                    <button
+                      onClick={() => { setShowCustomTip(false); setCustomTip(''); setTipPercent(0); }}
+                      className="h-12 px-4 rounded-xl border border-line-strong text-[13px] font-bold text-ink-3 hover:bg-sunken hover:text-ink"
+                    >
+                      Remove
                     </button>
-                    <button onClick={() => setAmountEntered(Math.ceil(totalWithTip).toString())} className="px-6 py-3 bg-amber-50 border border-[var(--pos-primary,#F59E0B)] text-[#D97706] font-bold rounded-full hover:bg-amber-100 active:scale-95 transition-all shadow-sm">
-                      Exact
-                    </button>
-                    {[500, 1000, 2000, 5000].map(amt => (
-                      <button key={amt} onClick={() => setAmountEntered(prev => (Number(prev || 0) + amt).toString())} className="px-6 py-3 bg-[#F1F5F9] border border-[#CBD5E1] text-[#0F172A] font-bold rounded-full hover:bg-[#E2E8F0] active:scale-95 transition-all shadow-sm">
-                        +{amt}
+                  </div>
+                ) : (
+                  <div className="grid grid-cols-4 gap-2">
+                    {[0, 10, 15, 20].map((pct) => (
+                      <button key={pct} onClick={() => setTipPercent(pct)} className={tipCls(tipPercent === pct && !showCustomTip)}>
+                        {pct === 0 ? 'None' : `${pct}%`}
                       </button>
                     ))}
+                    <button onClick={() => { setShowCustomTip(true); setTipPercent(0); }} className={`${tipCls(false)} col-span-4`}>
+                      Custom amount
+                    </button>
                   </div>
-                </div>
-
-                <div className="w-full md:w-[320px] grid grid-cols-3 gap-3 p-4 bg-[#F8FAFC] rounded-[32px] shrink-0 h-fit border border-[#CBD5E1] shadow-sm">
-                  {['1', '2', '3', '4', '5', '6', '7', '8', '9', '.', '0', 'backspace'].map((key, idx) => {
-                    if (key === 'backspace') {
-                      return (
-                        <button key={idx} onClick={() => handleNumpad(key)} className="h-16 bg-white border border-[#CBD5E1] rounded-2xl shadow-sm flex items-center justify-center active:scale-95 transition-transform duration-100 text-[#0F172A] hover:bg-[#F1F5F9]">
-                          <span className="material-symbols-outlined">backspace</span>
-                        </button>
-                      );
-                    }
-                    return (
-                      <button key={idx} onClick={() => handleNumpad(key)} className="h-16 bg-white border border-[#CBD5E1] rounded-2xl shadow-sm text-2xl font-bold active:scale-95 transition-transform duration-100 text-[#0F172A] hover:bg-[#F1F5F9]">
-                        {key}
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
-            )}
-
-            {/* Card Panel */}
-            {(activeMethod === 'CARD') && (
-              <div className="flex-1 flex flex-col items-center justify-center">
-                <div className="w-32 h-32 rounded-full border-2 border-amber-500 bg-amber-50 flex items-center justify-center mb-6 shadow-sm">
-                  <span className="material-symbols-outlined text-6xl text-[#D97706]">credit_card</span>
-                </div>
-                <h3 className="text-2xl font-bold font-clash text-[#0F172A]">Card Payment</h3>
-                <p className="text-[#64748B] font-medium mt-2">Amount Due: {formatPKR(totalWithTip)}</p>
-                <input type="text" value={authCode} onChange={(e) => setAuthCode(e.target.value)} placeholder="Authorization Code" className="w-72 px-4 py-3 bg-[#F8FAFC] border border-[#CBD5E1] rounded-xl mt-6 outline-none focus:border-[var(--pos-primary,#F59E0B)] text-[#0F172A] font-bold" />
-              </div>
-            )}
-
-            {/* JazzCash & EasyPaisa — gateway isn't configured yet; be
-                honest about it instead of showing a QR that goes nowhere. */}
-            {(activeMethod === 'JAZZCASH' || activeMethod === 'EASYPAISA') && (
-              <div className="flex-1 flex flex-col items-center justify-center text-center px-6">
-                <div className="w-32 h-32 rounded-full border-2 border-[#E2E8F0] bg-[#F8FAFC] flex items-center justify-center mb-6">
-                  <span className="material-symbols-outlined text-6xl text-[#94A3B8]">lock</span>
-                </div>
-                <h3 className="text-2xl font-bold font-clash text-[#0F172A]">{activeMethod === 'JAZZCASH' ? 'JazzCash' : 'EasyPaisa'} Isn't Connected</h3>
-                <p className="text-[#64748B] font-medium mt-2 max-w-sm">
-                  This payment gateway hasn't been configured for this branch yet. Ask a manager to set it up, or take payment as Cash or Card instead.
-                </p>
-              </div>
-            )}
-
-            {/* Split Panel */}
-            {(activeMethod === 'SPLIT') && (
-              <div className="flex-1 flex flex-col gap-6 mt-6 max-w-lg">
-                <h3 className="font-bold text-lg text-[#0F172A]">Split Payment — Total: {formatPKR(totalWithTip)}</h3>
-                <div className="flex gap-4 items-center">
-                  <select value={splitMethod1} onChange={(e) => setSplitMethod1(e.target.value as any)} className="px-4 py-3 bg-[#F8FAFC] border border-[#CBD5E1] rounded-xl flex-1 outline-none text-[#0F172A] font-semibold">
-                    <option value="CASH">Cash</option>
-                    <option value="CARD">Card</option>
-                  </select>
-                  <div className="flex items-center gap-2 flex-1 relative">
-                    <span className="absolute left-4 font-bold text-[#64748B]">PKR</span>
-                    <input type="number" value={splitAmount1} onChange={(e) => setSplitAmount1(e.target.value)} className="w-full pl-14 pr-4 py-3 bg-[#F8FAFC] border border-[#CBD5E1] rounded-xl outline-none text-[#0F172A] font-bold" />
-                  </div>
-                </div>
-                <div className="flex gap-4 items-center">
-                  <select value={splitMethod2} onChange={(e) => setSplitMethod2(e.target.value as any)} className="px-4 py-3 bg-[#F8FAFC] border border-[#CBD5E1] rounded-xl flex-1 outline-none text-[#0F172A] font-semibold">
-                    <option value="CASH">Cash</option>
-                    <option value="CARD">Card</option>
-                  </select>
-                  <div className="flex items-center gap-2 flex-1 relative">
-                    <span className="absolute left-4 font-bold text-[#64748B]">PKR</span>
-                    <input type="text" readOnly value={Math.round(splitNum2).toLocaleString('en-US')} className="w-full pl-14 pr-4 py-3 bg-[#F8FAFC] border border-[#CBD5E1] rounded-xl outline-none text-[#0F172A] font-bold opacity-70" />
-                  </div>
-                </div>
-                {splitNum1 > 0 && !isSplitValid && (
-                  <p className="text-rose-600 text-sm font-bold">Split amounts must add up to {formatPKR(totalWithTip)}</p>
                 )}
               </div>
-            )}
-          </div>
+            </div>
+          </aside>
+
+          {/* ── Taking the money ─────────────────────────────────────────── */}
+          <section className="flex-1 min-w-0 flex flex-col md:overflow-y-auto">
+            <div className="px-5 md:px-6 pt-5 flex items-center gap-3">
+              <div className="flex-1 grid grid-cols-3 sm:grid-cols-5 gap-2">
+                {[
+                  { method: 'CASH' as PaymentMethod, Icon: Banknote, label: 'Cash' },
+                  { method: 'CARD' as PaymentMethod, Icon: CreditCard, label: 'Card' },
+                  { method: 'SPLIT' as PaymentMethod, Icon: Split, label: 'Split' },
+                  { method: 'JAZZCASH' as PaymentMethod, Icon: QrCode, label: 'JazzCash' },
+                  { method: 'EASYPAISA' as PaymentMethod, Icon: QrCode, label: 'EasyPaisa' },
+                ].map(({ method, Icon, label }) => {
+                  const locked = UNCONFIGURED_METHODS.includes(method);
+                  return (
+                    <button
+                      key={method}
+                      onClick={() => { setActiveMethod(method); setAmountEntered(''); }}
+                      title={locked ? `${label} isn't connected yet` : undefined}
+                      className={tileCls(activeMethod === method, locked)}
+                    >
+                      {locked && <Lock className="absolute top-1.5 right-1.5 w-3 h-3 text-ink-4" />}
+                      {locked ? <Lock className="w-5 h-5" /> : <Icon className="w-6 h-6" />}
+                      <span className="text-[11px] font-bold truncate">{label}</span>
+                    </button>
+                  );
+                })}
+              </div>
+              <button
+                onClick={onClose}
+                aria-label="Close"
+                className="hidden md:grid w-10 h-10 place-items-center rounded-lg text-ink-3 hover:bg-sunken hover:text-ink shrink-0"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="px-5 md:px-6 py-5">
+              {activeMethod === 'CASH' && (
+                <div className="flex flex-col lg:flex-row gap-6">
+                  <div className="flex-1 min-w-0 flex flex-col gap-5">
+                    <div className="space-y-1">
+                      <p className="text-[11px] font-bold tracking-widest uppercase text-ink-3">Received</p>
+                      <p className="text-[44px] leading-tight font-bold text-ink tabular-nums tracking-tight border-b-2 border-line pb-1">
+                        {formatPKR(Number(amountEntered || 0))}
+                      </p>
+                    </div>
+                    <div className="space-y-1">
+                      <p className="text-[11px] font-bold tracking-widest uppercase text-ink-3">Change</p>
+                      <p className={`text-[38px] leading-tight font-bold tabular-nums tracking-tight ${isCashValid ? 'text-ok' : 'text-ink-4'}`}>
+                        {isCashValid ? formatPKR(Math.round(changeDue)) : '—'}
+                      </p>
+                    </div>
+                    {!isCashValid && cashNum > 0 && (
+                      <p className="-mt-2 text-[13px] text-ink-3">
+                        {formatPKR(Math.ceil(totalWithTip - cashNum))} more to cover the total.
+                      </p>
+                    )}
+                    <div className="flex flex-wrap gap-2">
+                      <button
+                        onClick={() => setAmountEntered(Math.ceil(totalWithTip).toString())}
+                        className="h-11 px-4 rounded-full border border-brand text-brand bg-brand/5 text-[13.5px] font-bold hover:bg-brand/10 active:scale-95 transition-all"
+                      >
+                        Exact
+                      </button>
+                      {quick.map((amt) => (
+                        <button
+                          key={amt}
+                          onClick={() => setAmountEntered((prev) => (Number(prev || 0) + amt).toString())}
+                          className="h-11 px-4 rounded-full border border-line-strong text-ink-2 text-[13.5px] font-bold tabular-nums hover:bg-sunken hover:text-ink active:scale-95 transition-all"
+                        >
+                          + {amt.toLocaleString('en-US')}
+                        </button>
+                      ))}
+                      <button
+                        onClick={() => setAmountEntered('')}
+                        className="h-11 px-4 rounded-full border border-line-strong text-danger text-[13.5px] font-bold hover:bg-danger/5 active:scale-95 transition-all"
+                      >
+                        Clear
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="lg:w-[320px] shrink-0 grid grid-cols-3 gap-2.5 content-start p-3 rounded-[28px] bg-canvas border border-line">
+                    {['1', '2', '3', '4', '5', '6', '7', '8', '9', '00', '0', 'backspace'].map((key) =>
+                      key === 'backspace' ? (
+                        <button key={key} onClick={() => handleNumpad('backspace')} className={`${keyCls} grid place-items-center text-ink-2`} aria-label="Delete">
+                          <Delete className="w-5 h-5" />
+                        </button>
+                      ) : key === '00' ? (
+                        <button key={key} onClick={() => setAmountEntered((prev) => (prev ? `${prev}00` : prev))} className={keyCls}>00</button>
+                      ) : (
+                        <button key={key} onClick={() => handleNumpad(key)} className={keyCls}>{key}</button>
+                      ),
+                    )}
+                  </div>
+                </div>
+              )}
+
+              {activeMethod === 'CARD' && (
+                <div className="h-full min-h-[280px] flex flex-col items-center justify-center text-center">
+                  <span className="w-28 h-28 rounded-full border-2 border-brand bg-brand/5 grid place-items-center mb-5">
+                    <CreditCard className="w-11 h-11 text-brand" />
+                  </span>
+                  <p className="text-[15px] text-ink-3">Take on the card machine</p>
+                  <p className="mt-1 text-[32px] font-bold text-ink tabular-nums tracking-tight">{formatPKR(totalWithTip)}</p>
+                  <label className="mt-5 w-full max-w-[320px] text-left">
+                    <span className="block text-[13px] font-medium text-ink-2 mb-1.5">Authorization code</span>
+                    <input
+                      type="text"
+                      value={authCode}
+                      onChange={(e) => setAuthCode(e.target.value)}
+                      placeholder="From the card slip"
+                      className="w-full h-12 px-3.5 rounded-xl border border-line-strong focus:border-ink focus:shadow-none bg-surface outline-none text-[15px] font-semibold text-ink placeholder:text-ink-4 placeholder:font-normal tracking-wide"
+                    />
+                  </label>
+                </div>
+              )}
+
+              {unconfigured && (
+                <div className="h-full min-h-[280px] flex flex-col items-center justify-center text-center px-6">
+                  <span className="w-28 h-28 rounded-full border-2 border-line bg-canvas grid place-items-center mb-5">
+                    <Lock className="w-11 h-11 text-ink-4" />
+                  </span>
+                  <p className="text-[17px] font-bold text-ink">{activeMethod === 'JAZZCASH' ? 'JazzCash' : 'EasyPaisa'} isn’t connected yet</p>
+                  <p className="mt-1.5 max-w-sm text-[13.5px] text-ink-3 leading-relaxed">
+                    A manager can set it up for this branch. Until then, take this payment as cash or card.
+                  </p>
+                </div>
+              )}
+
+              {activeMethod === 'SPLIT' && (
+                <div className="max-w-[520px] flex flex-col gap-4">
+                  <p className="text-[14px] font-medium text-ink-3">Split {formatPKR(totalWithTip)} across two payments.</p>
+                  {[
+                    { m: splitMethod1, setM: setSplitMethod1, value: splitAmount1, editable: true },
+                    { m: splitMethod2, setM: setSplitMethod2, value: String(Math.round(splitNum2)), editable: false },
+                  ].map((row, i) => (
+                    <div key={i} className="flex flex-col sm:flex-row items-stretch gap-2.5">
+                      <div className="grid grid-cols-2 gap-0.5 p-1 rounded-xl bg-sunken border border-line w-[168px] shrink-0">
+                        {(['CASH', 'CARD'] as const).map((m) => (
+                          <button key={m} onClick={() => row.setM(m)} className={segCls(row.m === m)}>
+                            {m === 'CASH' ? 'Cash' : 'Card'}
+                          </button>
+                        ))}
+                      </div>
+                      <label className={`flex-1 h-12 px-3.5 flex items-center gap-2 rounded-xl border ${row.editable ? 'border-line-strong focus-within:border-ink bg-surface' : 'border-line bg-sunken'}`}>
+                        <span className="text-[12.5px] font-semibold text-ink-3">PKR</span>
+                        {row.editable ? (
+                          <input
+                            type="number"
+                            value={splitAmount1}
+                            onChange={(e) => setSplitAmount1(e.target.value)}
+                            placeholder="0"
+                            className="w-full bg-transparent outline-none focus:shadow-none text-[16px] font-semibold text-ink tabular-nums"
+                          />
+                        ) : (
+                          <span className="text-[16px] font-semibold text-ink-2 tabular-nums">{Number(row.value).toLocaleString('en-US')}</span>
+                        )}
+                      </label>
+                    </div>
+                  ))}
+                  {splitNum1 > 0 && !isSplitValid && (
+                    <p className="text-[13px] font-medium text-danger">The two amounts must add up to {formatPKR(totalWithTip)}.</p>
+                  )}
+                </div>
+              )}
+            </div>
+          </section>
         </div>
 
-        {/* Sticky Bottom Bar */}
-        <div className="px-6 py-6 shrink-0 flex flex-col gap-4 relative z-10 border-t border-[#E2E8F0] bg-[#F8FAFC]">
+        <footer className="px-5 md:px-6 py-4 border-t border-line flex flex-col gap-2.5 shrink-0 bg-canvas">
           {!!orderId && !itemsTrustworthy && orderTotal > 0 && totalWithTip > 0 && (
-            <p className="text-amber-600 text-[12px] font-semibold text-center">
-              Billing this order&apos;s full total (PKR {Math.round(orderTotal).toLocaleString()}). The server confirms the final amount.
+            <p className="text-[12.5px] text-ink-3 text-center">
+              Billing the order’s full total ({formatPKR(Math.round(orderTotal))}); the server confirms the final amount.
             </p>
           )}
           {totalWithTip <= 0 && (
-            <p className="text-rose-600 text-sm font-bold text-center">
-              This order’s total couldn’t be read. Reopen it from Tickets, or cancel it — payment can’t be collected for PKR 0.
+            <p className="text-[13px] font-medium text-danger text-center">
+              This order’s total couldn’t be read. Reopen it from Tickets or cancel it; payment can’t be taken for PKR 0.
             </p>
           )}
-          <div className="flex gap-4">
-            <button
-              onClick={handleConfirm}
-              disabled={totalWithTip <= 0 || isProcessing || UNCONFIGURED_METHODS.includes(activeMethod) || (activeMethod === 'CASH' && !isCashValid) || (activeMethod === 'SPLIT' && !isSplitValid)}
-              className={`flex-1 h-[60px] bg-[var(--pos-primary,#F59E0B)] text-white rounded-2xl flex items-center justify-center gap-3 font-headline-sm text-lg font-bold transition-all active:scale-[0.98] shadow-md disabled:opacity-50 disabled:active:scale-100 ${(UNCONFIGURED_METHODS.includes(activeMethod) || (activeMethod === 'CASH' && !isCashValid) || (activeMethod === 'SPLIT' && !isSplitValid)) ? 'opacity-50 cursor-not-allowed' : ''
-                }`}
-            >
-              {isProcessing ? (
-                <span className="material-symbols-outlined animate-spin">progress_activity</span>
-              ) : (
-                <span className="material-symbols-outlined">check_circle</span>
-              )}
-              {isProcessing ? 'Processing...' : 'Confirm Payment'}
-            </button>
+          <div className="flex gap-2.5">
             <button
               onClick={() => handlePrintReceipt(activeMethod, cashNum || totalWithTip, changeDue)}
-              className="w-[60px] h-[60px] flex items-center justify-center rounded-2xl border border-[#CBD5E1] bg-white transition-all text-[#0F172A] hover:bg-[#F1F5F9] shadow-sm"
+              title="Print the bill"
+              aria-label="Print the bill"
+              className="w-14 h-14 grid place-items-center rounded-2xl border border-line-strong text-ink-2 hover:bg-sunken hover:text-ink shrink-0"
             >
-              <span className="material-symbols-outlined">print</span>
+              <Printer className="w-6 h-6" />
+            </button>
+            <button
+              onClick={handleConfirm}
+              disabled={confirmDisabled}
+              className="flex-1 h-14 rounded-2xl bg-brand text-on-brand text-[17px] font-bold flex items-center justify-center gap-2.5 transition-all enabled:hover:bg-brand-strong enabled:active:scale-[0.98] disabled:bg-sunken disabled:text-ink-3 disabled:cursor-not-allowed tabular-nums shadow-md"
+            >
+              {isProcessing && <Loader2 className="animate-spin w-5 h-5" />}
+              {confirmLabel}
             </button>
           </div>
-        </div>
-      </div>
-    </div>
+        </footer>
+    </Modal>
   );
 }

@@ -1,12 +1,13 @@
 import { prisma } from '@dineiz/db';
 import { upstash } from '../../lib/redis';
 import { generateOrderNumber, generateTokenNumber } from '../../lib/tokenGenerator';
-import { emitDashboardStatsUpdated, emitOrderUpdated, emitOrderCancelled } from '../../lib/socket';
+import { emitDashboardStatsUpdated, emitOrderUpdated, emitOrderCancelled, getIO } from '../../lib/socket';
 import { recomputeTableStatus, markTableOrderCompleted } from '../../lib/tableStatus';
 import { incrementShiftAggregate, decrementShiftAggregate, getBranchTodayAggregate } from '../../lib/shiftAggregate';
+import { refreezeShiftTotals } from '../../lib/shiftTotals';
 import { invalidatePattern } from '../../lib/cache';
 import { sendLowStockIfNeeded } from '../../lib/lowStock';
-import { enqueueZapierEvent } from '../../lib/webhooks';
+import { enqueueZapierEvent, enqueueCustomWebhookEvent } from '../../lib/webhooks';
 import { erpSyncQueue, analyticsQueue } from '../../lib/queue';
 import { redeemLoyaltyForOrder, earnLoyaltyForOrder } from '../loyalty/loyalty.service';
 import { deductInventoryForOrder, reverseOrDiscardInventoryForCancelledOrder } from '../inventory/inventory.service';
@@ -351,6 +352,7 @@ export async function createOrder(
   }
 
   enqueueZapierEvent({ tenantId, event: 'order.created', payload: order }).catch(() => {});
+  enqueueCustomWebhookEvent({ tenantId, event: 'order.created', payload: order }).catch(() => {});
 
   // Asynchronously process loyalty redemption (if any) during order creation
   if (orderData.redeemedPointsAmount) {
@@ -778,6 +780,61 @@ export async function updateOrder(tenantId: string, id: string, data: any) {
     throw err;
   }
 
+  // Status. The POS has states the database doesn't: SERVED means "on the
+  // table, not paid", which is still READY here; a void or a walk-out is a
+  // cancellation. They used to arrive verbatim, Prisma rejected them, the
+  // batch reported a 500 and the terminal retried forever: "Served", whole-
+  // order voids and walk-outs never reached the server, and the one stuck
+  // change then kept the shift from closing ("Can't reach the server").
+  if (typeof orderData.status === 'string') {
+    const TRANSLATE: Record<string, string> = { SERVED: 'READY', VOIDED: 'CANCELLED', WALKED_OUT: 'CANCELLED' };
+    orderData.status = TRANSLATE[orderData.status] ?? orderData.status;
+    if (!['PENDING', 'IN_KITCHEN', 'READY', 'COMPLETED', 'CANCELLED'].includes(orderData.status)) {
+      const err: any = new Error(`Unknown order status "${orderData.status}"`);
+      err.statusCode = 422;
+      throw err;
+    }
+    // A finished order never moves backwards. A status change queued before
+    // the payment can arrive after it (the terminal marked it served, then
+    // took the money); applying it reopened a paid order. A cancelled order
+    // stays cancelled; a completed one can only still be cancelled (void
+    // after payment). Anything else is answered with the order as it is.
+    const settled = existingOrder.status === 'CANCELLED'
+      || (existingOrder.status === 'COMPLETED' && orderData.status !== 'CANCELLED');
+    if (settled && !(payments && payments.length > 0) && orderData.status !== existingOrder.status) {
+      const current = await prisma.order.findUnique({
+        where: { id, tenantId },
+        include: { items: true, payments: true, orderDeals: true },
+      });
+      return current!;
+    }
+  }
+
+  // Money against an order that was cancelled or voided is refused. It was
+  // accepted: the update simply overwrote CANCELLED with COMPLETED, reviving
+  // a void (and its stock, and its shift's totals) without anyone deciding
+  // to. Permanent (409), so the terminal flags that payment for a manager
+  // instead of retrying it.
+  if (payments && payments.length > 0 && ['CANCELLED', 'VOIDED', 'WALKED_OUT'].includes(existingOrder.status)) {
+    const err: any = new Error(`Order #${existingOrder.orderNumber} was cancelled, so this payment was not recorded`);
+    err.statusCode = 409;
+    throw err;
+  }
+
+  // A payment for an order that is already paid is a replay: the terminal
+  // re-sent it because the first answer never reached it. Re-running the
+  // update replaced the recorded payment rows (deleteMany + create) with new
+  // ones, rewriting when the money was taken. Answer with the order as it
+  // stands instead. COMPLETED is terminal, so there is no legitimate second
+  // payment to lose here.
+  if (payments && payments.length > 0 && existingOrder.status === 'COMPLETED') {
+    const current = await prisma.order.findUnique({
+      where: { id, tenantId },
+      include: { items: true, payments: true, orderDeals: true },
+    });
+    return current!;
+  }
+
   if (payments && payments.length > 0) {
     const tenantBranding = await prisma.tenantBranding.findUnique({
       where: { tenantId },
@@ -902,9 +959,28 @@ export async function updateOrder(tenantId: string, id: string, data: any) {
 }
 
 export async function appendOrderItems(tenantId: string, id: string, newItems: any[]) {
-  const existingOrder = await prisma.order.findUnique({
-    where: { id, tenantId, status: { notIn: ['COMPLETED', 'CANCELLED'] } }
-  });
+  // Run independently of each other — createOrder already does the same for
+  // its own lookups. This used to be two sequential round trips (the order,
+  // then branding), which on a slow/cold Neon connection could push an
+  // otherwise-fine request past the client's per-request sync timeout: the
+  // terminal would see that as a failure and retry, even though the write
+  // itself was never the problem. ADD_ITEMS is on the hot path every time a
+  // cashier adds to an already-open order, so the extra latency here was not
+  // free — confirmed live: a close-shift sync-wait stuck on "0 of 1 order
+  // sending" traced back to this exact function.
+  const [existingOrder, tenantBranding] = await Promise.all([
+    prisma.order.findUnique({
+      where: { id, tenantId, status: { notIn: ['COMPLETED', 'CANCELLED'] } },
+    }),
+    prisma.tenantBranding.findUnique({
+      where: { tenantId },
+      select: {
+        cashTaxEnabled: true, cashTaxRate: true, cashTaxLabel: true,
+        cardTaxEnabled: true, cardTaxRate: true, cardTaxLabel: true,
+        taxRoundingMethod: true,
+      },
+    }),
+  ]);
 
   if (!existingOrder) {
     // Order is gone, or already COMPLETED/CANCELLED — an ADD_ITEMS retry can
@@ -916,35 +992,86 @@ export async function appendOrderItems(tenantId: string, id: string, newItems: a
     throw err;
   }
 
-  // Simple recalculation as requested by the user
+  // Recompute tax fresh on the whole new subtotal. This used to reuse
+  // `existingOrder.taxAmount` completely unchanged — a field only ever set
+  // once, at creation — so an order first punched with one item and topped
+  // up later kept billing tax on just that first item forever (a 3-item
+  // order — one item at creation, two appended after — showed "Total
+  // PKR 2,643" here: 2,600 subtotal + the frozen PKR 43 tax from the
+  // original single-item order, while PaymentModal, which always prices off
+  // the live item list, correctly showed "Total due PKR 2,730" — 2,600 +
+  // 5% = 130). `updateOrder`'s payment-time recalculation already ignores
+  // this stale field and prices off `totalAmount` fresh, so no order was
+  // ever actually mischarged — but every pre-payment display (tickets,
+  // order details, a printed pre-payment bill) quoted the wrong total.
   const newItemsTotal = newItems.reduce((sum, item) => sum + (Number(item.subtotal) || 0), 0);
   const newSubtotal = Number(existingOrder.totalAmount) + newItemsTotal;
   const taxableSubtotal = newSubtotal - Number(existingOrder.discountAmount);
-  // Using simple rounding for the total netAmount
-  const netAmount = taxableSubtotal + Number(existingOrder.taxAmount); // Assume tax recalculation later or simple sum
+
+  const cashTaxEnabled = tenantBranding?.cashTaxEnabled ?? true;
+  const cashTaxRate = tenantBranding?.cashTaxRate ?? 5;
+  const cardTaxEnabled = tenantBranding?.cardTaxEnabled ?? true;
+  const cardTaxRate = tenantBranding?.cardTaxRate ?? 17;
+  const cashTaxLabel = tenantBranding?.cashTaxLabel ?? 'GST (Cash)';
+  const cardTaxLabel = tenantBranding?.cardTaxLabel ?? 'GST (Card/Digital)';
+  const roundingMethod = tenantBranding?.taxRoundingMethod ?? 'ROUND';
+
+  // No payment method is known yet at append time (same as at creation) —
+  // resolveAppliedTax defaults to the cash rate here, matching what
+  // PaymentModal shows pre-payment and what createOrder itself assumes.
+  const { taxAmount, appliedTaxRate, appliedTaxLabel } = resolveAppliedTax(
+    [],
+    cashTaxEnabled, cardTaxEnabled, cashTaxRate, cardTaxRate, cashTaxLabel, cardTaxLabel,
+    taxableSubtotal, roundingMethod,
+  );
+  const netAmount = taxableSubtotal + taxAmount;
 
   const [_, updatedOrder] = await prisma.$transaction([
-    prisma.orderItem.createMany({ 
-      data: newItems.map((i: any) => ({ ...i, orderId: id })) 
+    prisma.orderItem.createMany({
+      data: newItems.map((i: any) => ({ ...i, orderId: id }))
     }),
-    prisma.order.update({ 
-      where: { id }, 
+    prisma.order.update({
+      where: { id },
       data: {
         totalAmount: newSubtotal,
-        netAmount: netAmount,
+        taxAmount,
+        netAmount,
+        appliedTaxRate,
+        appliedTaxLabel,
+        cashTaxRate: cashTaxRate / 100,
+        cardTaxRate: cardTaxRate / 100,
         status: ['DELIVERED', 'READY', 'BILL_REQUESTED'].includes(existingOrder.status) ? 'IN_KITCHEN' : undefined,
       }
     })
   ]);
 
-  const io = getIO();
-  if (io) {
-    io.to(`branch:${updatedOrder.branchId}`).emit('order:updated', { orderId: id });
-  }
+  // getIO was never imported here, so this line threw a ReferenceError after
+  // the items were already committed. The terminal saw a failed ADD_ITEMS,
+  // retried, and every retry appended the same items again (one test order
+  // collected fourteen copies of a single Seekh Kabab over five hours). A
+  // notification must never fail a write that has already happened.
+  try {
+    getIO()?.to(`branch:${updatedOrder.branchId}`).emit('order:updated', { orderId: id });
+  } catch { /* the live-orders cache bust below still refreshes other screens */ }
 
   invalidateLiveOrdersCache(tenantId, updatedOrder.branchId);
 
   return updatedOrder;
+}
+
+// Work that follows an order change but is not part of it: webhooks, Zapier,
+// ERP, cache busting, the dashboard broadcast, deal counters. It used to be
+// awaited inside the request, and a BullMQ add waits indefinitely for Redis
+// (maxRetriesPerRequest: null), so with Redis down every payment request hung
+// after the payment was already saved: the terminal never got its answer,
+// warned "still trying to sync", retried 20s later, and the Home screen's
+// totals (broadcast further down the same chain) never moved. The request now
+// answers once the money is recorded; this runs after, and a failure here is
+// logged, never surfaced as a failed payment.
+function afterResponse(label: string, work: () => Promise<unknown>): void {
+  setImmediate(() => {
+    work().catch((e: any) => console.warn(`[order side effect] ${label} failed:`, e?.message ?? e));
+  });
 }
 
 export async function enqueueOrderEvents(
@@ -953,15 +1080,23 @@ export async function enqueueOrderEvents(
   payments?: any[],
   redeemedPointsAmount?: number
 ) {
-  await enqueueZapierEvent({ tenantId, event: 'order.updated', payload: order }).catch(() => {});
+  afterResponse('zapier order.updated', () => enqueueZapierEvent({ tenantId, event: 'order.updated', payload: order }));
+  if (order.status === 'IN_KITCHEN') {
+    afterResponse('webhook sent_to_kitchen', () => enqueueCustomWebhookEvent({ tenantId, event: 'order.sent_to_kitchen', payload: order }));
+  }
+  if (order.status === 'READY') {
+    afterResponse('webhook marked_ready', () => enqueueCustomWebhookEvent({ tenantId, event: 'order.marked_ready', payload: order }));
+  }
   if (order.status === 'CANCELLED') {
     recordOrderVoided(order, { amount: Number(order.netAmount ?? 0), wholeOrder: true });
-    await enqueueZapierEvent({ tenantId, event: 'order.cancelled', payload: order }).catch(() => {});
+    afterResponse('zapier order.cancelled', () => enqueueZapierEvent({ tenantId, event: 'order.cancelled', payload: order }));
+    afterResponse('webhook order.cancelled', () => enqueueCustomWebhookEvent({ tenantId, event: 'order.cancelled', payload: order }));
     // If this order had already completed (a rare reopen-then-void), back it
     // out of the shift's running totals (spec Part 7 / Part 12).
     if (order.sideEffectsAppliedAt) {
       await decrementShiftAggregate(order, order.payments);
-      await broadcastShiftTotals(tenantId, order.branchId);
+      afterResponse('broadcast totals', () => broadcastShiftTotals(tenantId, order.branchId));
+      if (order.shiftId) await refreezeShiftTotals(order.shiftId, `order #${order.orderNumber} cancelled after close`).catch(() => {});
     }
   }
   if (order.status === 'COMPLETED') {
@@ -986,6 +1121,9 @@ export async function enqueueOrderEvents(
       // as a single row. Awaited (not fire-and-forget) so the broadcast
       // below carries the fresh number.
       await incrementShiftAggregate({ ...order, payments: payments ?? order.payments }, payments ?? order.payments);
+      // Paid after its shift was closed (the terminal was still sending it):
+      // the closed shift's totals and variance must include it.
+      if (order.shiftId) await refreezeShiftTotals(order.shiftId, `order #${order.orderNumber} paid after close`).catch(() => {});
 
       // Writes the ORDER_COMPLETED (and DISCOUNT_APPLIED) lines the Shift
       // Management timeline and the shift PDF are built from. Fire-and-forget
@@ -999,25 +1137,46 @@ export async function enqueueOrderEvents(
         redeemLoyaltyForOrder(order, redeemedPointsAmount).catch(e => console.error('Loyalty Redeem Error:', e));
       }
 
-      deductInventoryForOrder(order.id).catch(e => console.error('Inventory Deduction Error:', e));
-      await enqueueZapierEvent({ tenantId, event: 'order.completed', payload: order }).catch(() => {});
-      await erpSyncQueue.add('erp.sync', { tenantId }, {
+      deductInventoryForOrder(order.id).catch(async (e) => {
+        console.error('Inventory Deduction Error:', e);
+        // Fire-and-forget by design (must not block payment) — but a failure here means stock
+        // silently drifts from reality, so surface it in the same Anomalies feed the deduction
+        // logic itself already uses for negative-stock cases, instead of only a server log.
+        try {
+          await prisma.anomalyEvent.create({
+            data: {
+              tenantId, branchId: order.branchId, type: 'STOCK_DISCREPANCY', severity: 'HIGH',
+              description: `Automatic stock deduction failed for order #${order.orderNumber}: ${e?.message || 'unknown error'}`,
+              affectedEntityId: order.id,
+            },
+          });
+        } catch (anomalyErr) {
+          console.error('Failed to record inventory-deduction-failure anomaly:', anomalyErr);
+        }
+      });
+      // Spec Part 7 — bust the dashboard cache and push the fresh totals so
+      // the number moves within a second, no polling. First, so nothing else
+      // queued here can hold it up.
+      afterResponse('broadcast totals', () => broadcastShiftTotals(tenantId, order.branchId));
+      afterResponse('zapier order.completed', () => enqueueZapierEvent({ tenantId, event: 'order.completed', payload: order }));
+      afterResponse('webhook order.completed', () => enqueueCustomWebhookEvent({ tenantId, event: 'order.completed', payload: order }));
+      // This POS's order lifecycle has no separate "payment collected" step distinct from
+      // completion — an order is marked COMPLETED exactly when its payment is taken — so
+      // payment.collected fires here, with the actual payment rows as its payload.
+      afterResponse('webhook payment.collected', () => enqueueCustomWebhookEvent({ tenantId, event: 'payment.collected', payload: { order, payments: payments ?? order.payments } }));
+      afterResponse('erp sync', () => erpSyncQueue.add('erp.sync', { tenantId }, {
         attempts: 5,
         backoff: { type: 'exponential', delay: 2000 },
         removeOnComplete: true,
         removeOnFail: true,
-      }).catch(() => {});
-      // Spec Part 7 — bust the dashboard cache and push the fresh totals so
-      // the number moves within a second, no polling.
-      await broadcastShiftTotals(tenantId, order.branchId);
+      }));
 
       // Update Deal usage counters — one round trip per deal line
       // sequentially used to serialize N DB calls that don't depend on each
       // other; running them concurrently is safe since each is its own
-      // atomic increment (Postgres handles concurrent increments on the
-      // same row correctly, so two lines using the same deal just both add
-      // 1, same net result as before).
-      try {
+      // atomic increment. Runs once per order: it is inside the
+      // sideEffectsAppliedAt claim above.
+      afterResponse('deal usage', async () => {
         const orderDeals = await prisma.orderDeal.findMany({ where: { orderId: order.id } });
         await Promise.all(
           orderDeals
@@ -1029,12 +1188,10 @@ export async function enqueueOrderEvents(
               })
             )
         );
-      } catch (e) {
-        console.error('Failed to update deal usage:', e);
-      }
+      });
     }
   } else if (payments && payments.length > 0) {
-    await broadcastShiftTotals(tenantId, order.branchId);
+    afterResponse('broadcast totals', () => broadcastShiftTotals(tenantId, order.branchId));
   }
 }
 
