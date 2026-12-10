@@ -126,14 +126,7 @@ export function generateSoftwareApplicationSchema(
     softwareVersion: '2.4.0',
     description,
     url: 'https://dineiz.com',
-    softwareRequirements: 'Modern web browser, Android 8+, iOS 14+, Windows 10/11; optional 58mm/80mm ESC/POS thermal printer',
-    aggregateRating: {
-      '@type': 'AggregateRating',
-      ratingValue: '4.9',
-      reviewCount: '185',
-      bestRating: '5',
-      worstRating: '1',
-    },
+    softwareRequirements: 'Modern web browser, Android 8+, iOS 14+, Windows 10/11; optional 58mm/80mm ESC/POS thermal printer',
     featureList: [
       '100% Offline-First Local Outbox Synchronization',
       'Touch-Optimized Tablet & Mobile POS Billing',

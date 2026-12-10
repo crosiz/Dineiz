@@ -73,7 +73,7 @@ export default function POSPage() {
             Tablet POS System
           </span>
           <h1 className="text-4xl sm:text-5xl font-bold text-gray-900 tracking-tight max-w-3xl mx-auto">
-            The tablet POS that keeps up with{" "}
+            The restaurant tablet POS that keeps up with{" "}
             <span className="text-brand-500">your kitchen</span>
           </h1>
           <p className="text-lg text-gray-500 mt-4 max-w-xl mx-auto leading-relaxed">

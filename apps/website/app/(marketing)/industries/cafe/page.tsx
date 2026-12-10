@@ -49,7 +49,7 @@ export default function CafePage() {
           </div>
           
           <h1 className="text-[48px] md:text-[64px] font-extrabold text-[#1d1d1f] leading-[1.1] tracking-tight mb-6">
-            An experience as crafted as your <span className="text-[#FF6B35]">coffee.</span>
+            Café POS, as crafted as your <span className="text-[#FF6B35]">coffee.</span>
           </h1>
           
           <p className="text-[20px] text-[#6e6e73] font-medium leading-relaxed max-w-2xl mx-auto mb-10">
