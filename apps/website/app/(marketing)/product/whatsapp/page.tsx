@@ -30,7 +30,7 @@ export default function WhatsAppPage() {
         <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 text-center">
           <span className="inline-block text-xs font-semibold uppercase tracking-widest text-green-600 mb-4">WhatsApp Ordering</span>
           <h1 className="text-4xl sm:text-5xl font-bold text-gray-900 tracking-tight max-w-3xl mx-auto">
-            Orders straight from <span className="text-green-600">WhatsApp</span>
+            Restaurant orders straight from <span className="text-green-600">WhatsApp</span>
           </h1>
           <p className="text-lg text-gray-500 mt-4 max-w-xl mx-auto">Customers order in Urdu or English. The AI reads the message and drafts it — your staff confirms and sends it to the kitchen.</p>
           <div className="mt-8 flex flex-col sm:flex-row justify-center gap-3">

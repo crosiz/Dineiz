@@ -31,6 +31,39 @@ const jsonLd = {
   }
 };
 
+const RESTAURANT_FAQS = [
+  {
+    q: "What is the best restaurant POS system in Pakistan for a busy dine-in restaurant?",
+    a: "Look for a POS that keeps billing when the internet drops, sends orders straight to the kitchen, handles FBR and provincial sales tax, and controls cash at the counter. Dineiz does all four: it is offline-first, has a built-in kitchen display (KDS), supports FBR, PRA, SRB, KPRA and BRA tax setups, and adds void PINs and shift reconciliation to stop cash leakage.",
+  },
+  {
+    q: "Does Dineiz keep working when the internet goes down?",
+    a: "Yes. Orders, table changes and receipts are saved on the device first, so cashiers keep punching orders and printing bills during an outage. Everything syncs to the cloud automatically when the connection returns, without duplicate orders.",
+  },
+  {
+    q: "How does Dineiz help stop cash leakage and staff theft?",
+    a: "Every shift starts with an opening cash float and ends with a drawer reconciliation and Z-report. Voids and discounts need a manager PIN, so every change to a bill is recorded against a name.",
+  },
+  {
+    q: "Can I manage more than one branch?",
+    a: "Yes. Dineiz Console shows all branches in one dashboard: you can update menu prices everywhere at once and compare sales by location in real time. The Pro plan covers up to 3 branches; larger chains can talk to us about the Enterprise plan.",
+  },
+  {
+    q: "What hardware does a restaurant need?",
+    a: "No special hardware. Dineiz runs on Android tablets (Android 8+), iPads (iOS 14+) and Windows touch POS machines, and prints to standard 58mm or 80mm ESC/POS thermal printers over USB, Bluetooth, LAN or Wi-Fi.",
+  },
+  {
+    q: "How long does it take to set up?",
+    a: "Most restaurants are billing in under 15 minutes: sign up, add your menu, connect the printer and start. Our team helps with menu setup for free on WhatsApp.",
+  },
+];
+
+const faqJsonLd = {
+  "@context": "https://schema.org",
+  "@type": "FAQPage",
+  "mainEntity": RESTAURANT_FAQS.map((f) => ({ "@type": "Question", "name": f.q, "acceptedAnswer": { "@type": "Answer", "text": f.a } })),
+};
+
 export const dynamic = 'force-static';
 
 export default function RestaurantPage() {
@@ -49,7 +82,7 @@ export default function RestaurantPage() {
           </div>
           
           <h1 className="text-[48px] md:text-[64px] font-extrabold text-[#1d1d1f] leading-[1.1] tracking-tight mb-6">
-            The POS system that <span className="text-[#FF6B35]">pays for itself.</span>
+            The restaurant POS that <span className="text-[#FF6B35]">pays for itself.</span>
           </h1>
           
           <p className="text-[20px] text-[#6e6e73] font-medium leading-relaxed max-w-2xl mx-auto mb-10">
@@ -184,6 +217,26 @@ export default function RestaurantPage() {
 
         </div>
       </section>
+
+      <section className="bg-white py-20">
+        <div className="max-w-3xl mx-auto px-4 sm:px-6 lg:px-8">
+          <h2 className="text-[32px] md:text-[40px] font-bold text-[#1d1d1f] mb-8 tracking-tight text-center">
+            Restaurant POS questions
+          </h2>
+          <div className="space-y-3">
+            {RESTAURANT_FAQS.map((f) => (
+              <details key={f.q} className="group rounded-2xl border border-gray-200 bg-white p-6">
+                <summary className="cursor-pointer list-none text-[17px] font-semibold text-[#1d1d1f]">{f.q}</summary>
+                <p className="mt-3 text-[16px] leading-relaxed text-[#6e6e73]">{f.a}</p>
+              </details>
+            ))}
+          </div>
+        </div>
+      </section>
+      <script
+        type="application/ld+json"
+        dangerouslySetInnerHTML={{ __html: JSON.stringify(faqJsonLd) }}
+      />
 
       <div className="max-w-4xl mx-auto px-4 sm:px-6 lg:px-8 pb-12">
         <InternalLinks currentPath="/industries/restaurant" />

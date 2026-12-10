@@ -49,7 +49,7 @@ export default function FoodCartPage() {
           </div>
           
           <h1 className="text-[48px] md:text-[64px] font-extrabold text-[#1d1d1f] leading-[1.1] tracking-tight mb-6">
-            Apne mobile ko <span className="text-[#FF6B35]">cash counter</span> banayein.
+            Food cart billing app: apne mobile ko <span className="text-[#FF6B35]">cash counter</span> banayein.
           </h1>
           
           <p className="text-[20px] text-[#6e6e73] font-medium leading-relaxed max-w-2xl mx-auto mb-10">

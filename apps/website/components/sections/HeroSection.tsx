@@ -73,16 +73,16 @@ export function HeroSection() {
             animate={{ opacity: 1, y: 0 }}
             transition={{ duration: 0.5 }}
           >
-            <p className="text-sm font-semibold text-brand-700 tracking-wide mb-5">
-              Dineiz — Restaurant POS, built in Pakistan
-            </p>
+            <h1 className="text-sm font-semibold text-brand-700 tracking-wide mb-5">
+              Dineiz — Restaurant POS &amp; Billing Software in Pakistan
+            </h1>
 
-            <h1
+            <p
               className="font-bold tracking-tight text-[#1d1d1f] mb-6"
               style={{ fontSize: "clamp(2.4rem, 4.4vw, 3.6rem)", lineHeight: 1.08, letterSpacing: "-0.03em" }}
             >
               Never lose an order to a dropped connection.
-            </h1>
+            </p>
 
             <p className="text-[#6e6e73] text-lg leading-relaxed mb-9 max-w-lg">
               Dineiz brings billing, kitchen display, tables, staff, and inventory —

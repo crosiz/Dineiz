@@ -29,7 +29,7 @@ export default function FeaturesPage() {
         <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 text-center">
           <span className="inline-block text-xs font-semibold uppercase tracking-widest text-brand-500 mb-4">Features</span>
           <h1 className="text-4xl sm:text-5xl font-bold text-gray-900 tracking-tight max-w-3xl mx-auto">
-            Everything your restaurant needs
+            Restaurant POS features: everything your restaurant needs
           </h1>
           <p className="text-lg text-gray-500 mt-4 max-w-xl mx-auto">
             One platform to run billing, kitchen, analytics, and ordering — built for Pakistan.
