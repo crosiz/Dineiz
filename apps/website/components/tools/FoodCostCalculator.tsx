@@ -124,7 +124,7 @@ export function FoodCostCalculator() {
                   return (
                     <div key={r.id} className="rounded-2xl border border-[#e5e5ea] bg-[#fafafa] p-3">
                       <div className="grid grid-cols-2 md:grid-cols-12 gap-2 items-end">
-                        <div className="col-span-2 md:col-span-4">
+                        <div className="col-span-2 md:col-span-3">
                           <label className={label} htmlFor={`n${r.id}`}>Ingredient</label>
                           <input id={`n${r.id}`} className={field} value={r.name} placeholder="e.g. Chicken" onChange={(e) => update(r.id, { name: e.target.value })} />
                         </div>
@@ -132,11 +132,11 @@ export function FoodCostCalculator() {
                           <label className={label} htmlFor={`p${r.id}`}>You pay (Rs)</label>
                           <input id={`p${r.id}`} inputMode="decimal" className={field} value={r.buyPrice} onChange={(e) => update(r.id, { buyPrice: e.target.value })} />
                         </div>
-                        <div className="md:col-span-2">
+                        <div className="md:col-span-3">
                           <label className={label} htmlFor={`q${r.id}`}>For</label>
                           <div className="flex gap-1">
-                            <input id={`q${r.id}`} inputMode="decimal" className={field} value={r.buyQty} onChange={(e) => update(r.id, { buyQty: e.target.value })} />
-                            <select aria-label="Purchase unit" className={`${field} px-1`} value={r.buyUnit} onChange={(e) => {
+                            <input id={`q${r.id}`} inputMode="decimal" className={`${field} min-w-0`} value={r.buyQty} onChange={(e) => update(r.id, { buyQty: e.target.value })} />
+                            <select aria-label="Purchase unit" className={`${field} w-[5.5rem] shrink-0 px-2`} value={r.buyUnit} onChange={(e) => {
                               const bu = e.target.value as Unit;
                               const sameFam = unitInfo(bu).family === unitInfo(r.useUnit).family;
                               update(r.id, { buyUnit: bu, useUnit: sameFam ? r.useUnit : bu });
@@ -148,8 +148,8 @@ export function FoodCostCalculator() {
                         <div className="md:col-span-3">
                           <label className={label} htmlFor={`u${r.id}`}>Recipe uses</label>
                           <div className="flex gap-1">
-                            <input id={`u${r.id}`} inputMode="decimal" className={field} value={r.useQty} onChange={(e) => update(r.id, { useQty: e.target.value })} />
-                            <select aria-label="Recipe unit" className={`${field} px-1`} value={r.useUnit} onChange={(e) => update(r.id, { useUnit: e.target.value as Unit })}>
+                            <input id={`u${r.id}`} inputMode="decimal" className={`${field} min-w-0`} value={r.useQty} onChange={(e) => update(r.id, { useQty: e.target.value })} />
+                            <select aria-label="Recipe unit" className={`${field} w-[5.5rem] shrink-0 px-2`} value={r.useUnit} onChange={(e) => update(r.id, { useUnit: e.target.value as Unit })}>
                               {UNITS.filter((u) => u.family === fam).map((u) => <option key={u.value} value={u.value}>{u.label}</option>)}
                             </select>
                           </div>
