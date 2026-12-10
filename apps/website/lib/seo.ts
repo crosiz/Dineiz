@@ -126,7 +126,8 @@ export function generateSoftwareApplicationSchema(
     softwareVersion: '2.4.0',
     description,
     url: 'https://dineiz.com',
-    softwareRequirements: 'Modern web browser, Android 8+, iOS 14+, Windows 10/11; optional 58mm/80mm ESC/POS thermal printer',
+    softwareRequirements: 'Modern web browser, Android 8+, iOS 14+, Windows 10/11; optional 58mm/80mm ESC/POS thermal printer',
+
     featureList: [
       '100% Offline-First Local Outbox Synchronization',
       'Touch-Optimized Tablet & Mobile POS Billing',
@@ -246,11 +247,16 @@ export function generateOrganizationSchema() {
   return {
     '@context': 'https://schema.org',
     '@type': 'Organization',
+    '@id': `${BASE_URL}/#organization`,
     name: 'Dineiz',
+    alternateName: ['DINEIZ', 'Dineiz POS', 'Dineiz Restaurant POS'],
     legalName: 'Crosiz Technologies',
     url: BASE_URL,
+    parentOrganization: { '@type': 'Organization', name: 'Crosiz Technologies', url: 'https://crosiz.com' },
+    address: { '@type': 'PostalAddress', addressCountry: 'PK' },
+    slogan: 'Restaurant POS and billing software built for Pakistan',
     logo: `${BASE_URL}/logo.png`,
-    description: 'Offline-first restaurant POS and management software built in Pakistan by Crosiz Technologies.',
+    description: 'Dineiz is restaurant POS and billing software built in Pakistan by Crosiz Technologies for restaurants, cafés, dhabas, food carts and multi-branch chains. It keeps billing when the internet drops.',
     email: 'hello@dineiz.com',
     currenciesAccepted: ['PKR', 'USD', 'AED', 'SAR'],
     knowsAbout: [
@@ -259,7 +265,7 @@ export function generateOrganizationSchema() {
       'Kitchen Display Systems (KDS)',
       'WhatsApp AI Conversational Ordering',
       'Food & Beverage Inventory Control',
-      'GST & FBR Invoicing Compliance',
+      'Restaurant sales tax in Pakistan (PRA, SRB, KPRA)',
       'Thermal Receipt Printing (ESC/POS)',
       'Multi-Branch Restaurant Analytics',
       'Cafe Billing Systems',
@@ -285,12 +291,10 @@ export function generateWebSiteSchema() {
     '@context': 'https://schema.org',
     '@type': 'WebSite',
     name: 'Dineiz',
-    alternateName: ['Dineiz POS', 'Dineiz Restaurant Software', 'Dineiz Pakistan'],
+    alternateName: ['DINEIZ', 'Dineiz POS', 'Dineiz Restaurant Software', 'Dineiz Pakistan'],
     url: `${BASE_URL}/`,
-    publisher: {
-      '@type': 'Organization',
-      name: 'Dineiz',
-    },
+    inLanguage: 'en',
+    publisher: { '@id': `${BASE_URL}/#organization` },
     potentialAction: {
       '@type': 'SearchAction',
       target: `${BASE_URL}/blog?q={search_term_string}`,
