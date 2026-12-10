@@ -135,7 +135,7 @@ export function generateSoftwareApplicationSchema(
       'Visual Interactive Table Floor Plan Management',
       'Recipe-Level Raw Inventory & Automated Stock Depletion',
       'Blind Cash Drawer Reconciliation & Shift Z-Reports',
-      'FBR POS Invoicing & Provincial GST Tax Compliance',
+      'Cash vs Card Sales Tax Rates for PRA, SRB and KPRA',
       'Multi-Branch Centralized Menu & Reporting Console',
       'Thermal Receipt Printing via Bluetooth, USB, and LAN (ESC/POS)',
     ],
@@ -157,7 +157,7 @@ export function generateSoftwareApplicationSchema(
       {
         '@type': 'Offer',
         name: 'Go Pro',
-        price: '999',
+        price: '1999',
         priceCurrency: 'PKR',
         description: 'Mobile POS with unlimited orders and Bluetooth printing',
         availability: 'https://schema.org/InStock',

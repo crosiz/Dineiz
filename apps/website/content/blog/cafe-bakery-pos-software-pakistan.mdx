@@ -90,14 +90,14 @@ Dineiz runs **100% offline on local tablets and touchscreens**.
 
 Hospitality tax compliance in Pakistan requires automated handling of differential GST rates:
 
-- **Punjab (PRA)**: 5% GST on credit/debit card payments vs. 16% on cash payments.
-- **Sindh (SRB)**: 8% or 13% depending on restaurant category.
-- **Federal (FBR)**: Direct integration with POS invoicing and mandatory QR codes printed on thermal customer receipts.
+- **Punjab (PRA)**: 8% sales tax on card, mobile wallet and QR payments vs. 16% on cash (the card rate rose from 5% on July 1, 2026).
+- **Sindh (SRB)**: 15% on cash vs. 8% on card, mobile wallet and QR payments.
+- **Federal (FBR)**: Tier-1 retailers must integrate their POS with FBR, and each receipt carries an FBR invoice number and QR code.
 
 Dineiz is **pre-configured for Pakistani tax laws**. The cashier never has to do mental math:
 - When the customer taps their Visa or Mastercard, Dineiz automatically applies the compliant reduced card GST rate.
 - When paying cash, Dineiz adjusts to the standard cash GST rate.
-- Receipts include the required FBR / provincial QR code and invoice number automatically.
+- Receipts show your NTN and the tax amount separately. (Live FBR and provincial invoice syncing is on our roadmap.)
 
 ---
 
@@ -119,7 +119,7 @@ Dineiz lets you define exact bills of materials (BOM):
 | **Drink Modifiers** | One-tap customizable matrix | Complex dropdowns or manual notes | Limited / unsupported |
 | **Station Routing** | Separate Barista & Kitchen KDS | Single receipt printer | Single screen only |
 | **Offline Billing** | Full local offline sync | Offline local DB (desktop only) | Fails without active internet |
-| **Pakistan Split GST** | Native (5% Card / 16% Cash) | Requires manual setup | Not supported |
+| **Pakistan Split GST** | Native (8% Card / 16% Cash in Punjab) | Requires manual setup | Not supported |
 | **Pakistani Payments** | JazzCash, Raast, Cards, SadaPay | Card POS terminal only | Manual cash entry |
 | **Mobile Owner App** | Live sales & inventory on iOS/Android | Back-office desktop only | Limited web dashboard |
 | **Hardware** | Any Android tablet, iPad, or Touch POS | Heavy Windows PC & UPS required | Proprietary tablet required |

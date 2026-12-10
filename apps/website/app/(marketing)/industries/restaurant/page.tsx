@@ -34,7 +34,7 @@ const jsonLd = {
 const RESTAURANT_FAQS = [
   {
     q: "What is the best restaurant POS system in Pakistan for a busy dine-in restaurant?",
-    a: "Look for a POS that keeps billing when the internet drops, sends orders straight to the kitchen, handles FBR and provincial sales tax, and controls cash at the counter. Dineiz does all four: it is offline-first, has a built-in kitchen display (KDS), supports FBR, PRA, SRB, KPRA and BRA tax setups, and adds void PINs and shift reconciliation to stop cash leakage.",
+    a: "Look for a POS that keeps billing when the internet drops, sends orders straight to the kitchen, applies the right cash and card sales tax rates, and controls cash at the counter. Dineiz does all four: it is offline-first, has a built-in kitchen display (KDS), applies your province's cash and card tax rates (PRA, SRB, KPRA), and adds void PINs and shift reconciliation to stop cash leakage.",
   },
   {
     q: "Does Dineiz keep working when the internet goes down?",

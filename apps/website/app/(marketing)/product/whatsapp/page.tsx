@@ -22,7 +22,7 @@ const features = [
 export const dynamic = 'force-static';
 
 export default function WhatsAppPage() {
-  const jsonLd = generateSoftwareApplicationSchema("Dineiz WhatsApp Ordering", "AI-assisted WhatsApp ordering for Pakistani restaurants.", "999");
+  const jsonLd = generateSoftwareApplicationSchema("Dineiz WhatsApp Ordering", "AI-assisted WhatsApp ordering for Pakistani restaurants.", "5999");
   return (
     <>
       <script type="application/ld+json" dangerouslySetInnerHTML={{ __html: JSON.stringify(jsonLd) }} />
