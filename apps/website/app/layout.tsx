@@ -91,9 +91,7 @@ export default function RootLayout({
 
         <Footer />
         <Analytics />
-        {process.env.NEXT_PUBLIC_GA_ID && (
-          <GoogleAnalytics measurementId={process.env.NEXT_PUBLIC_GA_ID} />
-        )}
+        <GoogleAnalytics measurementId="GTM-PJ663VQS" />
       </body>
     </html>
   );

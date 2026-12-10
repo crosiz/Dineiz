@@ -23,6 +23,7 @@ export function ContactForm() {
       });
       
       if (res.ok) {
+        (window as unknown as { gtag?: (...args: unknown[]) => void }).gtag?.("event", "generate_lead", { form: "contact" });
         setStatus("success");
       } else {
         setStatus("error");
