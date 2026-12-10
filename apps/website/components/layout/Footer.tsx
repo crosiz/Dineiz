@@ -12,6 +12,7 @@ const productLinks = [
 
 const companyLinks = [
   { label: "About", href: "/about" },
+  { label: "Press", href: "/press" },
   { label: "Blog", href: "/blog" },
   { label: "Food Cost Calculator", href: "/tools/food-cost-calculator" },
   { label: "Sales Tax Calculator", href: "/tools/restaurant-sales-tax-calculator" },
