@@ -8,6 +8,7 @@ const LINKS = [
   { href: "/industries/food-cart", label: "Food Cart & Kiosk Software" },
   { href: "/pricing", label: "Dineiz Pricing Plans" },
   { href: "/tools/food-cost-calculator", label: "Free Food Cost Calculator" },
+  { href: "/tools/restaurant-sales-tax-calculator", label: "Restaurant Sales Tax Calculator" },
   { href: "/blog", label: "Restaurant Management Blog" }
 ];
 

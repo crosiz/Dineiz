@@ -14,6 +14,7 @@ const companyLinks = [
   { label: "About", href: "/about" },
   { label: "Blog", href: "/blog" },
   { label: "Food Cost Calculator", href: "/tools/food-cost-calculator" },
+  { label: "Sales Tax Calculator", href: "/tools/restaurant-sales-tax-calculator" },
   { label: "Careers", href: "/careers" },
   { label: "Contact", href: "/contact" },
   { label: "Built by Crosiz", href: "https://crosiz.com" },
