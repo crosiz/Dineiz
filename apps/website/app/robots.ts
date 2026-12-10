@@ -4,8 +4,15 @@ export default function robots(): MetadataRoute.Robots {
   const commonDisallows = ['/api/', '/admin-internal/'];
 
   const aiBots = [
+    'Googlebot',
+    'Bingbot',
+    'OAI-SearchBot',
     'GPTBot',
     'ChatGPT-User',
+    'Claude-SearchBot',
+    'Claude-User',
+    'Perplexity-User',
+    'Applebot',
     'ClaudeBot',
     'anthropic-ai',
     'PerplexityBot',
@@ -33,6 +40,5 @@ export default function robots(): MetadataRoute.Robots {
       })),
     ],
     sitemap: 'https://dineiz.com/sitemap.xml',
-    host: 'https://dineiz.com',
   }
 }

@@ -1,7 +1,6 @@
 "use client";
 
 import React from "react";
-import * as Accordion from "@radix-ui/react-accordion";
 import { ChevronDown, HelpCircle } from "lucide-react";
 
 import { HOMEPAGE_FAQS } from "@/lib/faqs";
@@ -23,30 +22,25 @@ export function FAQSection() {
           </p>
         </div>
 
-        <Accordion.Root type="single" collapsible className="flex flex-col gap-3.5">
+        <div className="flex flex-col gap-3.5">
           {HOMEPAGE_FAQS.map((item, index) => (
-            <Accordion.Item
+            <details
               key={index}
-              value={`home-faq-${index}`}
-              className="bg-white border border-gray-200 rounded-xl overflow-hidden shadow-xs hover:border-gray-300 transition-colors"
+              className="group bg-white border border-gray-200 rounded-xl overflow-hidden shadow-xs hover:border-gray-300 transition-colors"
             >
-              <Accordion.Header className="flex">
-                <Accordion.Trigger className="flex-1 flex items-center justify-between p-5 text-left text-[15px] sm:text-[16px] font-semibold text-gray-900 hover:text-brand-500 transition-colors group">
-                  <span className="pr-4">{item.question}</span>
-                  <ChevronDown
-                    size={18}
-                    className="text-gray-400 group-hover:text-brand-500 shrink-0 transition-transform duration-200 ease-out group-data-[state=open]:rotate-180"
-                  />
-                </Accordion.Trigger>
-              </Accordion.Header>
-              <Accordion.Content className="overflow-hidden text-[14px] text-gray-600 leading-relaxed">
-                <div className="px-5 pb-5 pt-0 border-t border-gray-50 mt-1 pt-3">
-                  {item.answer}
-                </div>
-              </Accordion.Content>
-            </Accordion.Item>
+              <summary className="flex items-center justify-between p-5 text-left text-[15px] sm:text-[16px] font-semibold text-gray-900 hover:text-brand-500 transition-colors cursor-pointer list-none [&::-webkit-details-marker]:hidden">
+                <span className="pr-4">{item.question}</span>
+                <ChevronDown
+                  size={18}
+                  className="text-gray-400 shrink-0 transition-transform duration-200 ease-out group-open:rotate-180"
+                />
+              </summary>
+              <div className="px-5 pb-5 border-t border-gray-50 pt-3 text-[14px] text-gray-600 leading-relaxed">
+                {item.answer}
+              </div>
+            </details>
           ))}
-        </Accordion.Root>
+        </div>
       </div>
     </section>
   );

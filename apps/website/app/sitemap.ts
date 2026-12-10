@@ -21,6 +21,7 @@ export default async function sitemap(): Promise<MetadataRoute.Sitemap> {
     { url: `${BASE}/tools/restaurant-sales-tax-calculator`, priority: 0.8, changeFrequency: 'monthly' },
     { url: `${BASE}/tools`, priority: 0.6, changeFrequency: 'monthly' },
     { url: `${BASE}/about`, priority: 0.6, changeFrequency: 'monthly' },
+    { url: `${BASE}/press`, priority: 0.5, changeFrequency: 'monthly' },
     { url: `${BASE}/contact`, priority: 0.6, changeFrequency: 'monthly' },
     { url: `${BASE}/blog`, priority: 0.7, changeFrequency: 'daily' },
     { url: `${BASE}/case-studies`, priority: 0.5, changeFrequency: 'monthly' },
