@@ -43,7 +43,7 @@ const field =
   "w-full rounded-xl border border-[#d2d2d7] bg-white px-3 py-2.5 text-[15px] text-[#1d1d1f] focus:outline-none focus:ring-2 focus:ring-[#FF6B35]/40 focus:border-[#FF6B35]";
 const label = "block text-[13px] font-semibold text-[#6e6e73] mb-1.5";
 const sel =
-  "w-[5.5rem] shrink-0 rounded-xl border border-[#d2d2d7] bg-white px-2 py-2.5 text-[15px] text-[#1d1d1f] focus:outline-none focus:ring-2 focus:ring-[#FF6B35]/40 focus:border-[#FF6B35]";
+  "w-[4.75rem] shrink-0 rounded-xl border border-[#d2d2d7] bg-white px-1.5 py-2.5 text-[15px] text-[#1d1d1f] focus:outline-none focus:ring-2 focus:ring-[#FF6B35]/40 focus:border-[#FF6B35]";
 
 function Verdict({ pct }: { pct: number }) {
   if (!Number.isFinite(pct) || pct <= 0) return null;
@@ -114,7 +114,7 @@ export function FoodCostCalculator() {
       </div>
 
       {tab === "plate" ? (
-        <div className="grid lg:grid-cols-[1.6fr_1fr]">
+        <div className="grid lg:grid-cols-[2fr_1fr]">
           <div className="p-6 md:p-8 space-y-6">
             <div>
               <h3 className="text-[18px] font-bold text-[#1d1d1f] mb-1">1. Ingredients for one batch</h3>
@@ -137,7 +137,7 @@ export function FoodCostCalculator() {
                         <div className="md:col-span-3">
                           <label className={label} htmlFor={`q${r.id}`}>For</label>
                           <div className="flex gap-1">
-                            <input id={`q${r.id}`} inputMode="decimal" className={`${field} min-w-0 flex-1`} value={r.buyQty} onChange={(e) => update(r.id, { buyQty: e.target.value })} />
+                            <input id={`q${r.id}`} inputMode="decimal" className={`${field} min-w-0 flex-1 px-2`} value={r.buyQty} onChange={(e) => update(r.id, { buyQty: e.target.value })} />
                             <select aria-label="Purchase unit" className={sel} value={r.buyUnit} onChange={(e) => {
                               const bu = e.target.value as Unit;
                               const sameFam = unitInfo(bu).family === unitInfo(r.useUnit).family;
@@ -150,7 +150,7 @@ export function FoodCostCalculator() {
                         <div className="md:col-span-3">
                           <label className={label} htmlFor={`u${r.id}`}>Recipe uses</label>
                           <div className="flex gap-1">
-                            <input id={`u${r.id}`} inputMode="decimal" className={`${field} min-w-0 flex-1`} value={r.useQty} onChange={(e) => update(r.id, { useQty: e.target.value })} />
+                            <input id={`u${r.id}`} inputMode="decimal" className={`${field} min-w-0 flex-1 px-2`} value={r.useQty} onChange={(e) => update(r.id, { useQty: e.target.value })} />
                             <select aria-label="Recipe unit" className={sel} value={r.useUnit} onChange={(e) => update(r.id, { useUnit: e.target.value as Unit })}>
                               {UNITS.filter((u) => u.family === fam).map((u) => <option key={u.value} value={u.value}>{u.label}</option>)}
                             </select>
