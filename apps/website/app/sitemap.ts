@@ -18,6 +18,8 @@ export default async function sitemap(): Promise<MetadataRoute.Sitemap> {
     { url: `${BASE}/industries/cafe`, priority: 0.7, changeFrequency: 'monthly' },
     { url: `${BASE}/industries/food-cart`, priority: 0.7, changeFrequency: 'monthly' },
     { url: `${BASE}/tools/food-cost-calculator`, priority: 0.8, changeFrequency: 'monthly' },
+    { url: `${BASE}/tools/restaurant-sales-tax-calculator`, priority: 0.8, changeFrequency: 'monthly' },
+    { url: `${BASE}/tools`, priority: 0.6, changeFrequency: 'monthly' },
     { url: `${BASE}/about`, priority: 0.6, changeFrequency: 'monthly' },
     { url: `${BASE}/contact`, priority: 0.6, changeFrequency: 'monthly' },
     { url: `${BASE}/blog`, priority: 0.7, changeFrequency: 'daily' },
