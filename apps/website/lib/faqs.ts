@@ -17,15 +17,15 @@ export const HOMEPAGE_FAQS = [
   },
   {
     question: "Is Dineiz free for small food carts, dhabas, and home kitchens?",
-    answer: "Yes! Dineiz offers the 'Go Free' plan, which is 100% free forever for small vendors, street carts, and roadside dhabas. It supports up to 100 orders per month on the Dineiz Go Android app with full offline billing. Paid tiers start at just PKR 999/month (~$3.50 USD) with a 14-day free trial on all paid plans.",
+    answer: "Yes! Dineiz offers the 'Go Free' plan, which is 100% free forever for small vendors, street carts, and roadside dhabas. It supports up to 30 orders a day on the Dineiz Go Android app with full offline billing. The paid mobile plan, Go Pro, is PKR 1,999/month, and the full restaurant system starts at PKR 2,999/month, with a 14-day free trial on all paid plans.",
   },
   {
     question: "How does Dineiz handle multi-branch restaurant chains and franchise reporting?",
     answer: "With Dineiz Console, multi-branch operators can manage all outlets from a single dashboard. You can update menu prices across all branches simultaneously, compare location revenue in real-time, enforce staff role permissions, and view consolidated sales and inventory telemetry from anywhere on your phone.",
   },
   {
-    question: "Does Dineiz support FBR POS integration and provincial sales tax (SRB, PRA, KPRA)?",
-    answer: "Yes. Dineiz includes configurable tax modules for Pakistan's Federal Board of Revenue (FBR) POS invoicing mandates with QR codes, as well as provincial authorities including PRA, SRB, KPRA, and BRA. It also supports differentiated tax rates for cash versus credit/debit card payments.",
+    question: "Does Dineiz handle FBR and provincial sales tax (PRA, SRB, KPRA)?",
+    answer: "Dineiz applies the correct sales tax rate for each payment method, so cash and card bills are taxed at your province's rates (for example, 16% cash and 8% card in Punjab from July 2026). Your NTN prints on every receipt, with the tax shown separately. Live invoice syncing with FBR, PRA, SRB and KPRA servers is on our roadmap; Tier-1 restaurants should use an integration route approved by their tax authority in the meantime.",
   },
   {
     question: "How quickly can our restaurant get started with Dineiz?",
