@@ -30,6 +30,9 @@ export default async function sitemap(): Promise<MetadataRoute.Sitemap> {
     { url: `${BASE}/partners`, priority: 0.4, changeFrequency: 'monthly' },
     { url: `${BASE}/privacy-policy`, priority: 0.2, changeFrequency: 'monthly' },
     { url: `${BASE}/terms-of-service`, priority: 0.2, changeFrequency: 'monthly' },
+    { url: `${BASE}/go/privacy`, priority: 0.2, changeFrequency: 'monthly' },
+    { url: `${BASE}/go/terms`, priority: 0.2, changeFrequency: 'monthly' },
+    { url: `${BASE}/go/delete-account`, priority: 0.2, changeFrequency: 'monthly' },
     { url: `${BASE}/refund-policy`, priority: 0.2, changeFrequency: 'monthly' },
     { url: `${BASE}/cookie-policy`, priority: 0.2, changeFrequency: 'monthly' },
   ].map(page => ({ ...page, lastModified: now, changeFrequency: page.changeFrequency as "weekly" | "monthly" | "daily" }))
