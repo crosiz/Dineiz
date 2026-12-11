@@ -6,7 +6,7 @@ export const PLANS = [
     monthlyPrice: 0,
     annualPrice: 0,
     cta: 'Download Free App',
-    ctaLink: 'https://play.google.com/store/apps/details?id=pk.dineiz.go',
+    ctaLink: 'https://play.google.com/store/apps/details?id=com.dineiz.go',
     color: '#6B7280',
     features: {
       included: [
