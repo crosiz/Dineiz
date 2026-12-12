@@ -1,0 +1,169 @@
+---
+title: "Restaurant Billing Software in Pakistan: What Your Bills Must Do in 2026"
+description: "What restaurant billing software in Pakistan must do in 2026: PRA invoice rules, cash vs card tax by province, offline billing, features and what it costs."
+date: "2026-12-12"
+author: "Dineiz Team"
+category: "Guides"
+tags: ["Billing Software", "Sales Tax", "PRA", "Restaurant POS"]
+keywords: ["restaurant billing software pakistan", "restaurant billing system", "restaurant bill format pakistan", "pra compliant restaurant bill", "billing software for restaurant"]
+ogImage: "/api/og?title=Restaurant%20Billing%20Software%20in%20Pakistan"
+---
+
+Restaurant billing software in Pakistan has one job that a register or a calculator can't do well: produce a correct, numbered bill for every order, charge the right sales tax for how the customer pays, and keep a record you can't quietly change later. In 2026 that job got stricter. Punjab now taxes cash bills at 16% and card, wallet or QR bills at 8%. The Punjab Revenue Authority (PRA) has banned pre-bills and kitchen slips as final receipts, and restaurants were told to issue computerised invoices through PRA's Electronic Invoice Monitoring System (EIMS) by 30 November 2026.
+
+This guide explains what a compliant bill needs, which features matter day to day, how to test software before you pay, and what it costs. Rules are as of December 2026. Confirm anything that affects your tax with PRA, SRB, KPRA or FBR.
+
+## Billing software vs a full POS
+
+The terms get mixed up, so here is how we use them:
+
+- **Billing software** turns an order into a bill: items, prices, tax, discounts, payment method, receipt and daily totals.
+- **A restaurant POS** adds the rest of the operation around the bill: tables, kitchen display, inventory, staff accounts and reports across branches.
+
+A tea stall or food cart may only need billing. A dine-in restaurant with waiters needs the POS parts too. Most products sold in Pakistan do both, so the real question is which features you need now and which you can add later. Our [guide to choosing a restaurant POS](/blog/choose-restaurant-pos-pakistan) covers the wider decision. This one focuses on the bill itself.
+
+## What a restaurant bill in Punjab must show
+
+PRA's 2026 instructions to restaurants, as reported in the press, come down to five points:
+
+1. **A computerised receipt, not a handwritten one.** Daily Pakistan reported in November 2026 that PRA told hotels, restaurants, coffee shops and marriage halls to issue computerised invoices through EIMS instead of handwritten bills or temporary payment slips, with full implementation due by 30 November 2026.
+2. **A PRA invoice number and QR code.** ProPakistani reported in August 2026 that customers were told to ask for a digital receipt carrying a PRA invoice number and QR code.
+3. **No pre-bills or kitchen slips as the final bill.** The same report says restaurants may not hand over kitchen orders, unpaid bills, pre-bills or temporary bills as proof of payment.
+4. **Card and digital payments accepted.** Customers were urged to report businesses that refuse them.
+5. **The guidelines on display.** Restaurants, coffee shops and food chains were told to put PRA's guidelines up where customers can see them.
+
+The penalties are serious. Daily Pakistan reported fines of Rs 400,000 to Rs 1 million depending on the violation, and sealing for up to a month for repeat offenders.
+
+### How EIMS works behind the bill
+
+PRA's own POS component and eIMS user manual (version 1.0, 2026) shows what happens under the hood:
+
+- The restaurant registers each branch and each POS counter on PRA's portal, choosing its sector (the list includes "Restaurants").
+- For every invoice, the POS sends PRA the counter ID, the restaurant's own invoice number, the date and time, the sale value, the tax charged, any discount, the bill total, the **payment mode** (cash, card, mixed and others) and the line items with their tax rates.
+- PRA sends back its own fiscal invoice number.
+- Returns and cancellations go as a separate invoice type. The manual says invoices can't be edited directly once they have synced with PRA.
+
+That last point matters for how you run the counter. Good billing software records a cancellation as a cancellation, with a reason and a staff name. It never deletes or rewrites a bill.
+
+For the registration steps, see our [PRA registration guide for restaurants](/blog/pra-registration-restaurants). The [FBR and restaurant sales tax guide](/blog/fbr-pos-integration-guide) covers the integration side.
+
+## Sales tax by payment method: the rates your software must apply
+
+Your software has to pick the rate from the payment method on each bill. A single flat "GST %" setting isn't enough.
+
+| Where | Authority | Cash | Card, wallet or QR | Source and date |
+|---|---|---|---|---|
+| Punjab | PRA | 16% | 8% | Punjab Finance Act 2026, from 1 July 2026 (Profit; confirmed by PRA to Geo Fact Check) |
+| Sindh | SRB | 15% | 8% (card) | SRB statement reported in July 2024 |
+| Islamabad | FBR | 15% | 5% (cards or QR) | From 1 July 2025, as reported by ProPakistani |
+| Khyber Pakhtunkhwa | KPRA | Check with KPRA | Check with KPRA | We could not verify a current rate |
+
+Two details from the reports are worth knowing. In Punjab, the 8% rate covers both dine-in and takeaway when the customer pays through an eligible digital channel. In Islamabad, the reported 5% digital rate comes with no input tax adjustment.
+
+**What the difference looks like on a bill.** Take a food bill of Rs 2,000 before tax (an illustrative figure):
+
+| Where | Paid in cash | Paid by card or QR |
+|---|---|---|
+| Punjab | Rs 2,000 + Rs 320 = Rs 2,320 | Rs 2,000 + Rs 160 = Rs 2,160 |
+| Sindh | Rs 2,000 + Rs 300 = Rs 2,300 | Rs 2,000 + Rs 160 = Rs 2,160 |
+| Islamabad | Rs 2,000 + Rs 300 = Rs 2,300 | Rs 2,000 + Rs 100 = Rs 2,100 |
+
+Try your own numbers in our [restaurant sales tax calculator](/tools/restaurant-sales-tax-calculator).
+
+**Mixed payments.** PRA's manual lists "Mixed" as a payment mode, so some customers will pay partly in cash and partly by card. Ask any vendor exactly how their software splits the tax on a mixed bill, and check the answer with your tax adviser.
+
+## Features that matter at a busy counter
+
+Beyond tax, these are the features that save time and stop money going missing.
+
+**Speed**
+- A menu grid with categories, so a cashier can punch a ten-item order in seconds.
+- Half and full portions, extra roti, and "less spicy" notes without typing.
+- Separate kitchen tickets, so the bill and the kitchen order are never the same piece of paper.
+
+**Control**
+- A login for each staff member, so every bill, discount and cancellation has a name on it.
+- Cancellations and discounts recorded, never deleted. Our [staff theft prevention guide](/blog/restaurant-staff-theft-prevention) shows why this matters.
+- An end-of-shift report that splits cash, card and wallet payments, so the drawer can be counted against it.
+
+**Reliability**
+- **Offline billing.** Internet outages and load-shedding are normal. Billing must continue without internet and sync later.
+- Bluetooth or network printing to a cheap thermal printer.
+- A UPS for the tablet, router and printer. (See our [POS hardware price guide](/blog/restaurant-pos-hardware-price-pakistan).)
+
+**Customer side**
+- Receipts on WhatsApp as well as paper, useful when the printer runs out of rolls.
+- Loyalty and deals, if regulars matter to your business.
+
+**Compliance**
+- Correct cash and card rates applied automatically.
+- If you are in Punjab, PRA EIMS invoices with a PRA invoice number and QR code. Ask the vendor to show you a live invoice that has reached PRA, not a screenshot.
+
+## A 20-minute test before you pay
+
+Run this on any trial before you commit:
+
+1. Add 15 of your real menu items with your real prices.
+2. Punch a five-item dine-in order. Time it.
+3. Pay it in cash and check the tax line. Then punch the same order, pay by card and check again.
+4. Cancel one item after the kitchen ticket has printed. See what the system records, and who it says did it.
+5. Switch off the Wi-Fi and bill three more orders. Switch it back on and check they sync once, with no duplicates.
+6. Close the shift. Check that the report splits cash, card and wallet totals.
+7. Send one receipt to your own WhatsApp.
+8. Ask in writing whether invoices reach PRA, SRB or FBR today, or whether that is planned.
+
+If a product fails step 3 or step 5, keep looking.
+
+## What restaurant billing software costs
+
+Prices vary a lot, and many vendors don't publish theirs. Always ask for the full monthly cost per branch, including any tax-integration fee, extra devices and support.
+
+Dineiz publishes its prices in rupees:
+
+| Dineiz plan | Price | What it covers |
+|---|---|---|
+| Go Free | PKR 0 | Android billing app, up to 30 orders a day, 1 staff account, works offline |
+| Go Pro | PKR 1,999/month (PKR 19,990/year) | Unlimited orders, GST tax configuration, loyalty, deals, 2 staff accounts, 30-day reports |
+| Starter | PKR 2,999/month | Tablet POS, kitchen display, tables, basic inventory, 5 staff accounts |
+| Pro | PKR 5,999/month | Up to 3 branches, full inventory with recipes, Foodpanda integration, QR table ordering |
+| Enterprise | Custom | Unlimited branches and custom integrations |
+
+Paid plans start with a 14-day free trial. See [pricing](/pricing) for details.
+
+## Where Dineiz fits, honestly
+
+Dineiz applies the cash and card tax rates automatically on every bill, keeps billing when the internet drops and syncs later, and can send receipts on WhatsApp. A small counter can start free with [Dineiz Go](/product/go) on an Android phone. A dine-in restaurant usually starts with the tablet-based [Dineiz POS](/product/pos).
+
+**What Dineiz does not do yet:** live invoice integration with FBR, PRA and SRB is on our roadmap and is not available today. If PRA requires you to issue EIMS invoices now, make sure your setup produces PRA invoice numbers and QR codes before you rely on Dineiz, or any POS, for compliance.
+
+## FAQ
+
+### What is the best restaurant billing software in Pakistan?
+There isn't one answer for every outlet. Choose software that applies the right cash and card tax rates, keeps billing offline, records every cancellation with a staff name, and meets your province's invoicing rules. If you are in Punjab, that means PRA EIMS invoices. Run the 20-minute test above on a free trial before you pay.
+
+### Can I give the customer the kitchen slip as the bill?
+No, not in Punjab. PRA has banned kitchen orders, unpaid bills, pre-bills and temporary bills as final receipts. The customer should get a computerised invoice.
+
+### Is the 8% rate only for card payments?
+In Punjab, the 8% rate covers debit cards, credit cards, mobile wallets and QR code payments, for dine-in and takeaway. Cash and other methods are taxed at 16%.
+
+### Does billing software need internet?
+It shouldn't need it to make a bill. Choose software that keeps billing offline and syncs when the connection returns. Note that EIMS posting to PRA happens online, so ask how the vendor handles invoices made while offline.
+
+### Can I start with free billing software?
+Yes, if you are small. Dineiz Go Free costs PKR 0 for up to 30 orders a day on an Android phone. Our guide to [free restaurant billing apps in Pakistan](/blog/free-restaurant-billing-apps-pakistan) compares the free options and their limits.
+
+### How do I set menu prices with tax in mind?
+Work out the plate cost of each dish first with our [food cost calculator](/tools/food-cost-calculator). Then decide whether your menu shows prices before or after tax, and say so on the menu. Remember that the tax you collect belongs to the tax authority, not to you.
+
+## Sources
+
+All pages were opened in December 2026.
+
+- [Profit: Punjab increases restaurant sales tax on digital payments to 8% (1 Jul 2026)](https://profit.pakistantoday.com.pk/2026/07/01/punjab-increases-restaurant-sales-tax-on-digital-payments-to-8percent-from-today)
+- [Geo Fact Check: Punjab has increased sales tax on restaurant bills paid by card to 8%](https://www.geo.tv/latest/673313-true-punjab-has-increased-sales-tax-on-restaurant-bills-paid-by-card-to-8)
+- [ProPakistani: Punjab issues new billing rules for restaurants (18 Aug 2026)](https://propakistani.pk/2026/08/18/punjab-issues-new-billing-rules-for-restaurants/)
+- [Daily Pakistan: Hotels, marriage halls in Punjab face fines of up to Rs10 lac over electronic billing violations (11 Nov 2026)](https://en.dailypakistan.com.pk/11-Nov-2026/hotels-marriage-halls-in-punjab-face-fines-of-up-to-rs10lac-over-electronic-billing-violations)
+- [PRA: POS Component and eIMS User Manual (v1.0, 2026)](https://e.pra.punjab.gov.pk/templates/POS_COMPONENT_and_eIMS_User_Manual.pdf)
+- [The Express Tribune: SRB clarifies service tax on card payments at restaurants remains at 8% (23 Jul 2024)](https://tribune.com.pk/story/2482253/entertainment)
+- [ProPakistani: FBR imposes 15% GST on hotels and restaurants in Islamabad, 5% on digital payments (2 Jul 2025)](https://propakistani.pk/2025/07/02/fbr-imposes-15-gst-on-marriage-halls-hotels-clubs-farmhouses-in-islamabad/)

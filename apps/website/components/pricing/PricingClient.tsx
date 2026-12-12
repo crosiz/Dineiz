@@ -33,7 +33,7 @@ export function PricingClient() {
             Pricing
           </span>
           <h1 className="text-[40px] md:text-[56px] font-bold text-[#0A0A0A] leading-[1.1] mb-4 text-center">
-            Simple, honest pricing.
+            POS software prices in Pakistan, from PKR 0
           </h1>
           <p className="text-[18px] md:text-[20px] text-[#6B7280] mb-12 text-center max-w-2xl">
             Start free. Pay when you grow. No surprises.

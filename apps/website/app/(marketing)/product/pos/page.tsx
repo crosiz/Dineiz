@@ -1,12 +1,13 @@
 import React from "react";
+import { SEO_COPY } from "@/lib/seoCopy";
+import { SeoIntroFaq } from "@/components/seo/SeoIntroFaq";
 import { Tablet, ShieldCheck, Zap, WifiOff, Layout, CreditCard, HelpCircle } from "lucide-react";
 import Link from "next/link";
 import { generateSEOMetadata, generateSoftwareApplicationSchema, generateFAQSchema } from "@/lib/seo";
 
 export const metadata = generateSEOMetadata({
-  title: "Dineiz POS — Tablet Point of Sale System for Restaurants in Pakistan",
-  description:
-    "Dineiz POS is a touch-optimized tablet POS system built for Pakistani restaurants. Order management, kitchen display, table map, and multiple payment methods. Free trial available.",
+  title: SEO_COPY["/product/pos"].title,
+  description: SEO_COPY["/product/pos"].description,
   path: "/product/pos",
 });
 
@@ -73,8 +74,7 @@ export default function POSPage() {
             Tablet POS System
           </span>
           <h1 className="text-4xl sm:text-5xl font-bold text-gray-900 tracking-tight max-w-3xl mx-auto">
-            The restaurant tablet POS that keeps up with{" "}
-            <span className="text-brand-500">your kitchen</span>
+            Restaurant POS system for Pakistan:{" "}<span className="text-brand-500">tablet billing, kitchen display and tables</span>
           </h1>
           <p className="text-lg text-gray-500 mt-4 max-w-xl mx-auto leading-relaxed">
             Built for speed, accuracy, and reliability during peak dining hours in Pakistani restaurants.
@@ -181,6 +181,7 @@ export default function POSPage() {
           </div>
         </div>
       </section>
+      <SeoIntroFaq copy={SEO_COPY["/product/pos"]} heading="A restaurant POS system built for Pakistan" showFaq={false} />
     </>
   );
 }

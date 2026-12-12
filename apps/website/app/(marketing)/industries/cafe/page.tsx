@@ -1,4 +1,6 @@
 import React from "react";
+import { SEO_COPY } from "@/lib/seoCopy";
+import { SeoIntroFaq } from "@/components/seo/SeoIntroFaq";
 import { generateSEOMetadata } from "@/lib/seo";
 import Link from "next/link";
 import { QrCode, Heart, Palette, Smartphone, Coffee, Star, Check } from "lucide-react";
@@ -6,8 +8,8 @@ import { FinalCTASection } from "@/components/sections/FinalCTASection";
 import { InternalLinks } from "@/components/seo/InternalLinks";
 
 export const metadata = generateSEOMetadata({
-  title: 'Café POS Pakistan — Dineiz Coffee Shop Billing Software',
-  description: 'Elevate your café experience with Dineiz. QR ordering, loyalty programs, and beautiful digital receipts. Perfect for coffee shops across Pakistan.',
+  title: SEO_COPY["/industries/cafe"].title,
+  description: SEO_COPY["/industries/cafe"].description,
   keywords: ['café POS Pakistan', 'coffee shop billing system Pakistan', 'café management software', 'QR menu Pakistan'],
   canonical: 'https://dineiz.com/industries/cafe',
 });
@@ -49,7 +51,7 @@ export default function CafePage() {
           </div>
           
           <h1 className="text-[48px] md:text-[64px] font-extrabold text-[#1d1d1f] leading-[1.1] tracking-tight mb-6">
-            Café POS, as crafted as your <span className="text-[#FF6B35]">coffee.</span>
+            Cafe POS for Pakistani coffee shops and cafes
           </h1>
           
           <p className="text-[20px] text-[#6e6e73] font-medium leading-relaxed max-w-2xl mx-auto mb-10">
@@ -211,6 +213,7 @@ export default function CafePage() {
       <div className="max-w-4xl mx-auto px-4 sm:px-6 lg:px-8 pb-12">
         <InternalLinks currentPath="/industries/cafe" />
       </div>
+      <SeoIntroFaq copy={SEO_COPY["/industries/cafe"]} heading="Which Dineiz plan fits your cafe" faqHeading="Cafe POS questions" />
       <FinalCTASection />
     </>
   );

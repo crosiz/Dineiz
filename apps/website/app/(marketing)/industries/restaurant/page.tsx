@@ -1,4 +1,6 @@
 import React from "react";
+import { SEO_COPY } from "@/lib/seoCopy";
+import { SeoIntroFaq } from "@/components/seo/SeoIntroFaq";
 import { generateSEOMetadata } from "@/lib/seo";
 import Link from "next/link";
 import { BarChart3, ShieldCheck, LayoutGrid, Tablet, CheckCircle2 } from "lucide-react";
@@ -6,8 +8,8 @@ import { FinalCTASection } from "@/components/sections/FinalCTASection";
 import { InternalLinks } from "@/components/seo/InternalLinks";
 
 export const metadata = generateSEOMetadata({
-  title: 'Restaurant POS Pakistan — Dineiz Management Software',
-  description: 'The premier restaurant POS and management software in Pakistan. Prevent theft, manage tables, run KDS, and track real-time analytics. Multi-branch ready.',
+  title: SEO_COPY["/industries/restaurant"].title,
+  description: SEO_COPY["/industries/restaurant"].description,
   keywords: ['restaurant POS Pakistan', 'restaurant management software Pakistan', 'multi branch POS system', 'GST restaurant POS Pakistan'],
   canonical: 'https://dineiz.com/industries/restaurant',
 });
@@ -82,7 +84,7 @@ export default function RestaurantPage() {
           </div>
           
           <h1 className="text-[48px] md:text-[64px] font-extrabold text-[#1d1d1f] leading-[1.1] tracking-tight mb-6">
-            The restaurant POS that <span className="text-[#FF6B35]">pays for itself.</span>
+            Restaurant management software for Pakistan,{" "}<span className="text-[#FF6B35]">from one counter to three branches</span>
           </h1>
           
           <p className="text-[20px] text-[#6e6e73] font-medium leading-relaxed max-w-2xl mx-auto mb-10">
@@ -241,6 +243,7 @@ export default function RestaurantPage() {
       <div className="max-w-4xl mx-auto px-4 sm:px-6 lg:px-8 pb-12">
         <InternalLinks currentPath="/industries/restaurant" />
       </div>
+      <SeoIntroFaq copy={SEO_COPY["/industries/restaurant"]} heading="Restaurant management software, from one counter to three branches" showFaq={false} />
       <FinalCTASection />
     </>
   );
