@@ -1,4 +1,6 @@
 import React from "react";
+import { SEO_COPY } from "@/lib/seoCopy";
+import { SeoIntroFaq } from "@/components/seo/SeoIntroFaq";
 import { generateSEOMetadata } from "@/lib/seo";
 import Link from "next/link";
 import { Smartphone, Printer, Receipt, ArrowRight, CheckCircle2, TrendingUp, Users } from "lucide-react";
@@ -6,8 +8,8 @@ import { FinalCTASection } from "@/components/sections/FinalCTASection";
 import { InternalLinks } from "@/components/seo/InternalLinks";
 
 export const metadata = generateSEOMetadata({
-  title: 'Dhaba Billing Software Pakistan — Dineiz Free App',
-  description: 'Billing software for dhabas in Pakistan. Download free. Works on any Android phone. Bluetooth printer support. No monthly fee.',
+  title: SEO_COPY["/industries/dhaba"].title,
+  description: SEO_COPY["/industries/dhaba"].description,
   keywords: ['dhaba billing software', 'dhaba POS Pakistan', 'dhaba billing app free', 'road dhaba billing system'],
   canonical: 'https://dineiz.com/industries/dhaba',
 });
@@ -46,7 +48,7 @@ export default function DhabaPage() {
         <div className="max-w-4xl mx-auto px-4 sm:px-6 lg:px-8 text-center">
           
           <h1 className="text-[48px] md:text-[64px] font-extrabold text-[#1d1d1f] leading-[1.1] tracking-tight mb-6">
-            Dhaba billing software, har dhabe ke liye <span className="text-[#FF6B35]">smart billing.</span>
+            Dhaba billing software:{" "}<span className="text-[#FF6B35]">har order ka bill, seedha phone se</span>
           </h1>
           
           <p className="text-[20px] text-[#6e6e73] font-medium leading-relaxed max-w-2xl mx-auto mb-10">
@@ -214,6 +216,7 @@ export default function DhabaPage() {
       <div className="max-w-4xl mx-auto px-4 sm:px-6 lg:px-8 pb-12">
         <InternalLinks currentPath="/industries/dhaba" />
       </div>
+      <SeoIntroFaq copy={SEO_COPY["/industries/dhaba"]} heading="Dhaba billing, seedha phone se" faqHeading="Aksar poochay janay walay sawal" />
       <FinalCTASection />
     </>
   );

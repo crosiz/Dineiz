@@ -1,19 +1,20 @@
 import React from "react";
+import { SEO_COPY } from "@/lib/seoCopy";
+import { SeoIntroFaq } from "@/components/seo/SeoIntroFaq";
 import Link from "next/link";
 import { Smartphone, WifiOff, ReceiptText, Zap, Globe, CreditCard } from "lucide-react";
 import { generateSEOMetadata, generateSoftwareApplicationSchema } from "@/lib/seo";
 
 export const metadata = generateSEOMetadata({
-  title: "Dineiz Go — Free Mobile POS App for Food Carts & Small Restaurants in Pakistan",
-  description:
-    "Dineiz Go is a free mobile POS app for small food businesses in Pakistan. Take orders and print receipts — all on an Android phone.",
+  title: SEO_COPY["/product/go"].title,
+  description: SEO_COPY["/product/go"].description,
   path: "/product/go",
 });
 
 const features = [
   { icon: Smartphone, title: "Runs on Any Android Phone", desc: "No expensive hardware needed. Just install the app on your existing Android phone and start billing." },
   { icon: WifiOff, title: "Works Offline", desc: "Internet cuts out? No problem. Dineiz Go keeps taking orders and syncs when you're back online." },
-  { icon: ReceiptText, title: "GST Receipts on Mobile", desc: "Print itemized GST receipts via Bluetooth thermal printer directly from your phone." },
+  { icon: ReceiptText, title: "Receipts on Mobile", desc: "Print itemized receipts via Bluetooth thermal printer directly from your phone. GST tax setup comes with Go Pro." },
   { icon: Zap, title: "Ultra-Fast Checkout", desc: "Counter and cart mode designed for speed — perfect for high-volume street food situations." },
   { icon: CreditCard, title: "Flexible Payments", desc: "Record cash and split payments without needing a card machine." },
   { icon: Globe, title: "Multi-Language UI", desc: "Switch between English and Urdu interface — whichever your staff is comfortable with." },
@@ -30,7 +31,7 @@ export default function GoPage() {
         <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 text-center">
           <span className="inline-block text-xs font-semibold uppercase tracking-widest text-brand-500 mb-4">Mobile POS</span>
           <h1 className="text-4xl sm:text-5xl font-bold text-gray-900 tracking-tight max-w-3xl mx-auto">
-            Free mobile POS for <span className="text-brand-500">food carts & small restaurants</span>
+            Free billing software for restaurants,{" "}<span className="text-brand-500">dhabas and food carts</span>
           </h1>
           <p className="text-lg text-gray-500 mt-4 max-w-xl mx-auto">Runs on any Android phone. No hardware cost. Start billing in 14 minutes.</p>
           <div className="mt-8 flex flex-col sm:flex-row justify-center gap-3">
@@ -61,6 +62,7 @@ export default function GoPage() {
           </div>
         </div>
       </section>
+      <SeoIntroFaq copy={SEO_COPY["/product/go"]} heading="Free billing software for small restaurants in Pakistan" faqHeading="Questions about Dineiz Go" />
     </>
   );
 }

@@ -1,11 +1,13 @@
 import React from "react";
+import { SEO_COPY } from "@/lib/seoCopy";
+import { SeoIntroFaq } from "@/components/seo/SeoIntroFaq";
 import { generateSEOMetadata, generateFAQSchema } from "@/lib/seo";
 import { PLANS, PRICING_FAQS } from "@/lib/plans";
 import { PricingClient } from "@/components/pricing/PricingClient";
 
 export const metadata = generateSEOMetadata({
-  title: 'Pricing — Restaurant POS Plans Starting at PKR 0',
-  description: 'Dineiz pricing plans for every restaurant size. Free forever plan for dhabas. Mobile POS from PKR 1,999/month. 14-day free trial on all paid plans.',
+  title: SEO_COPY["/pricing"].title,
+  description: SEO_COPY["/pricing"].description,
   keywords: ['restaurant POS price Pakistan', 'billing software price', 'POS system cost Pakistan'],
   canonical: 'https://dineiz.com/pricing',
 });
@@ -54,6 +56,7 @@ export default function PricingPage() {
         dangerouslySetInnerHTML={{ __html: JSON.stringify(faqJsonLd) }}
       />
       <PricingClient />
+      <SeoIntroFaq copy={SEO_COPY["/pricing"]} heading="POS software prices in Pakistan, explained" showFaq={false} />
     </>
   );
 }
