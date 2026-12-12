@@ -11,9 +11,9 @@
     "@dineiz/pos-portal-db": "workspace:*",
     "@fastify/cors": "^10.0.0",
     "bcrypt": "^6.0.0",
-    "better-auth": "^1.6.5",
+    "better-auth": "1.6.35",
     "dotenv": "^16.4.5",
-    "fastify": "^5.0.0",
+    "fastify": "^5.12.9",
     "fastify-plugin": "^5.0.0",
     "fastify-type-provider-zod": "^6.1.0",
     "zod": "^3.23.8"

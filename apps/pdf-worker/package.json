@@ -8,8 +8,7 @@
     "dev": "node server.mjs"
   },
   "dependencies": {
-    "express": "^4.19.2",
+    "express": "^4.22.3",
     "puppeteer": "^24.9.0"
   }
 }
-
