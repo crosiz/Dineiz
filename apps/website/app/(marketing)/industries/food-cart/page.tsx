@@ -7,7 +7,7 @@ import { InternalLinks } from "@/components/seo/InternalLinks";
 
 export const metadata = generateSEOMetadata({
   title: 'Food Cart Billing App Pakistan — Free POS for Street Food',
-  description: 'The best free billing app for food carts and street food in Pakistan. No printer needed—send receipts via WhatsApp. 100% Free.',
+  description: 'Free billing app for food carts and street food stalls in Pakistan. Works on any Android phone, offline, with WhatsApp receipts. Up to 30 orders a day free.',
   keywords: ['food cart billing Pakistan', 'street food billing app', 'thela billing software', 'mobile POS Pakistan'],
   canonical: 'https://dineiz.com/industries/food-cart',
 });
@@ -30,6 +30,22 @@ const jsonLd = {
     "audienceType": "Food cart, thela, and street food vendors in Pakistan"
   }
 };
+
+const STEPS: [string, string][] = [
+  ["Sign up on the free plan", "Go Free costs nothing and needs no card. It covers up to 30 orders a day."],
+  ["Add your menu", "Type in each item and its price once, for example Zinger burger Rs 350 or large fries Rs 150."],
+  ["Take orders", "Tap the items, take cash or record a split payment, and the daily total updates by itself."],
+  ["Send the bill", "Share the receipt on WhatsApp, or print it if you connect a Bluetooth thermal printer later."],
+  ["Check the day's total", "See what you sold and what came in before you pack up."],
+];
+
+const FAQS: [string, string][] = [
+  ["Is the Dineiz food cart app really free?", "Yes. The Go Free plan is free with no time limit and covers up to 30 orders a day. If you sell more, Go Pro is PKR 1,999 a month for unlimited daily orders."],
+  ["Do I need a receipt printer?", "No. You can send the bill to the customer on WhatsApp. If you want paper receipts, connect a Bluetooth thermal printer."],
+  ["Which phone do I need?", "Any Android phone running Android 7 or newer with 2 GB of RAM. The app needs about 15 MB of storage."],
+  ["Does it work without internet?", "Yes. Orders are saved on the phone and sync when the connection comes back."],
+  ["Can I use it for a dhaba or small café too?", "Yes. Many small counters start on the free plan. Busier places with tables usually move to the Starter plan."],
+];
 
 export const dynamic = 'force-static';
 
@@ -182,6 +198,32 @@ export default function FoodCartPage() {
           </div>
         </div>
       </section>
+
+      <section className="bg-white py-16">
+        <div className="max-w-3xl mx-auto px-4 sm:px-6 lg:px-8 space-y-12">
+          <div>
+            <h2 className="text-[28px] md:text-[34px] font-bold text-[#1d1d1f] tracking-tight mb-5">Start billing your cart in 10 minutes</h2>
+            <ol className="space-y-4 list-decimal pl-5">
+              {STEPS.map(([k, v]) => (
+                <li key={k} className="text-[17px] text-[#3a3a3c]"><strong className="text-[#1d1d1f]">{k}.</strong> {v}</li>
+              ))}
+            </ol>
+            <p className="mt-5 text-[16px] text-[#3a3a3c]">Setting your prices? Our free <Link href="/tools/food-cost-calculator" className="text-[#FF6B35] font-semibold hover:underline">food cost calculator</Link> shows what each item costs you and the price you need.</p>
+          </div>
+          <div>
+            <h2 className="text-[28px] md:text-[34px] font-bold text-[#1d1d1f] tracking-tight mb-5">Food cart billing questions</h2>
+            <div className="space-y-3">
+              {FAQS.map(([q, a]) => (
+                <details key={q} className="rounded-2xl border border-[#d2d2d7] p-5">
+                  <summary className="cursor-pointer text-[17px] font-semibold text-[#1d1d1f]">{q}</summary>
+                  <p className="mt-3 text-[16px] text-[#3a3a3c] leading-relaxed">{a}</p>
+                </details>
+              ))}
+            </div>
+          </div>
+        </div>
+      </section>
+      <script type="application/ld+json" dangerouslySetInnerHTML={{ __html: JSON.stringify({ "@context": "https://schema.org", "@type": "FAQPage", mainEntity: FAQS.map(([q, a]) => ({ "@type": "Question", name: q, acceptedAnswer: { "@type": "Answer", text: a } })) }) }} />
 
       <div className="max-w-4xl mx-auto px-4 sm:px-6 lg:px-8 pb-12">
         <InternalLinks currentPath="/industries/food-cart" />
