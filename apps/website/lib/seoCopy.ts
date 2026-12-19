@@ -132,7 +132,7 @@ export const SEO_COPY: Record<string, SeoCopy> = {
     "description": "Cafe POS for Pakistan: fast counter billing, loyalty and deals, kitchen display and QR table ordering. Start free on Android or try a paid plan free 14 days.",
     "h1": "Cafe POS for Pakistani coffee shops and cafes",
     "intro": [
-      "Dineiz is a cafe POS built in Pakistan. It suits a two-table coffee corner as well as a busy cafe with a kitchen.",
+      "Dineiz is a cafe POS built in Islamabad for Pakistani coffee shops, from PKR 0 on an Android phone to PKR 2,999 a month for a tablet POS with a kitchen display. It suits a two-table coffee corner as well as a busy cafe with a kitchen.",
       "Small counter? Start with Dineiz Go on an Android phone. Go Free costs PKR 0 for up to 30 orders a day. Go Pro (PKR 1,999 a month) removes the order limit and adds a customer loyalty program, deals and promotions, and GST tax configuration.",
       "Cafe with seating and a kitchen? The Starter plan (PKR 2,999 a month) gives you a tablet POS, a kitchen display so food orders reach the kitchen on a screen, table and floor management, basic inventory and five staff accounts.",
       "Want guests to order from the table? QR table ordering comes with the Pro plan (PKR 5,999 a month), along with full inventory with recipes, customer CRM and support for up to three branches.",
@@ -208,7 +208,7 @@ export const SEO_COPY: Record<string, SeoCopy> = {
     "description": "Dineiz POS software prices in Pakistan: Go Free PKR 0, Go Pro 1,999, Starter 2,999 and Pro 5,999 a month. No setup fee, 14-day free trial on paid plans.",
     "h1": "POS software price in Pakistan: Dineiz plans from PKR 0",
     "intro": [
-      "Here is what Dineiz POS software costs in Pakistan, in rupees, with nothing hidden. Start free on an Android phone, and pay only when your restaurant needs more.",
+      "Dineiz POS software costs PKR 0 to PKR 5,999 a month in Pakistan: Go Free is PKR 0, Go Pro PKR 1,999, Starter PKR 2,999 and Pro PKR 5,999, and Enterprise is quoted for each chain. Start free on an Android phone, and pay only when your restaurant needs more.",
       "Every paid plan starts with a 14-day free trial. There's no setup fee and no onboarding fee. You can pay with JazzCash, EasyPaisa, a debit or credit card, or by bank transfer on annual plans. The yearly price works out to two months free.",
       "Not sure which plan fits? A food cart or dhaba usually starts on Go Free. A cafe or restaurant with seating and a kitchen usually starts on Starter. An owner opening a second branch usually needs Pro.",
       "Every plan keeps billing when the internet drops. On plans with tax configuration (Go Pro and above), the cash or card sales-tax rate is applied for you. One thing no plan includes yet: live invoice integration with FBR, PRA and SRB, which is on our roadmap.",
