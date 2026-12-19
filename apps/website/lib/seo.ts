@@ -253,7 +253,7 @@ export function generateOrganizationSchema() {
     legalName: 'Crosiz Technologies',
     url: BASE_URL,
     parentOrganization: { '@type': 'Organization', name: 'Crosiz Technologies', url: 'https://crosiz.com' },
-    address: { '@type': 'PostalAddress', addressCountry: 'PK' },
+    address: { '@type': 'PostalAddress', addressLocality: 'Islamabad', addressRegion: 'Islamabad Capital Territory', addressCountry: 'PK' },
     slogan: 'Restaurant POS and billing software built for Pakistan',
     logo: `${BASE_URL}/logo.png`,
     description: 'Dineiz is restaurant POS and billing software built in Pakistan by Crosiz Technologies for restaurants, cafés, dhabas, food carts and multi-branch chains. It keeps billing when the internet drops.',

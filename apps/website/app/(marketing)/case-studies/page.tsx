@@ -4,12 +4,17 @@ import { MapPin, ArrowRight } from "lucide-react";
 import { getAllCaseStudies } from "@/lib/mdx";
 import { generateSEOMetadata } from "@/lib/seo";
 
-export const metadata = generateSEOMetadata({
-  title: "Dineiz Customer Success Stories — Pakistani Restaurants",
-  description:
-    "Read how Pakistani restaurants increased revenue, stopped staff theft, and streamlined kitchen operations with Dineiz.",
-  path: "/case-studies",
-});
+// Kept out of Google's index until at least one real, permission-backed case study exists.
+export async function generateMetadata() {
+  const studies = await getAllCaseStudies();
+  return generateSEOMetadata({
+    title: "Dineiz Customer Stories — Pakistani Restaurants",
+    description:
+      "How Pakistani restaurants, cafés and dhabas run billing, kitchen and stock on Dineiz.",
+    path: "/case-studies",
+    noIndex: studies.length === 0,
+  });
+}
 
 export const dynamic = 'force-static';
 
