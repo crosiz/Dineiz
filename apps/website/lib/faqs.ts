@@ -1,6 +1,6 @@
 export const HOMEPAGE_FAQS = [
   {
-    question: "What makes Dineiz the best POS system for restaurants, cafes, and food businesses?",
+    question: "What makes Dineiz different from other restaurant POS systems?",
     answer: "Dineiz is engineered specifically for hospitality environments where internet connectivity and power reliability can fluctuate. Unlike cloud-only POS systems that freeze when the connection drops, Dineiz is 100% offline-first: it punches orders, prints thermal receipts, and syncs seamlessly once reconnected. It integrates tablet billing, an Android mobile app (Dineiz Go), WhatsApp AI conversational ordering, kitchen displays (KDS), and raw recipe inventory into one easy system.",
   },
   {
@@ -30,6 +30,10 @@ export const HOMEPAGE_FAQS = [
   {
     question: "How quickly can our restaurant get started with Dineiz?",
     answer: "Most restaurants go live within 14 minutes. You can sign up, enter or import your menu categories, connect your thermal printer, and start punching tickets immediately. Our team also provides free guided onboarding and menu setup assistance via WhatsApp (+92-314-1986044).",
+  },
+  {
+    question: "How do you pronounce Dineiz?",
+    answer: "Dineiz is said \"dine-iz\": \"dine\" as in dining, then \"iz\". It is spelled D-I-N-E-I-Z, and the website is dineiz.com. Dineiz is made by Crosiz Technologies in Islamabad, Pakistan.",
   },
 ];
 
