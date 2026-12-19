@@ -284,7 +284,7 @@ export function buildReceipt(order: PrintOrder): Uint8Array {
   // who explicitly turned it off (white-label) still got it on every
   // physical receipt regardless.
   if (branding.showPoweredBy !== false) {
-    p.center().println('Powered by Dineiz POS');
+    p.center().println('Powered by Dineiz - dineiz.com');
   }
 
   p.cut();

@@ -13,9 +13,9 @@ import { FinalCTASection } from "@/components/sections/FinalCTASection";
 import { generateSEOMetadata, generateFAQSchema, generateWebSiteSchema } from "@/lib/seo";
 
 export const metadata = generateSEOMetadata({
-  title: "Dineiz — Best Restaurant POS System in Pakistan & MENA",
+  title: "Dineiz: Restaurant POS Software in Pakistan That Works Offline",
   description:
-    "The best restaurant POS, billing software, and WhatsApp ordering system in Pakistan and MENA. Clean, minimal, and modest point of sale for food businesses.",
+    "Restaurant POS and billing software made in Islamabad for restaurants, cafés, dhabas and food carts in Pakistan. Keeps billing when the internet drops. Free plan, paid plans from PKR 1,999 a month.",
   path: "/",
 });
 

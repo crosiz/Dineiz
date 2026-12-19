@@ -331,6 +331,11 @@ async function addFooter(doc: jsPDF, y: number, showThankYou = false) {
   } else {
     doc.text('POWERED BY DINEIZ', PAPER_WIDTH / 2, y, { align: 'center' });
   }
+  // Customer bills only (addFooter(..., true)); kitchen tickets keep the short footer.
+  if (showThankYou) {
+    doc.setFontSize(7);
+    doc.text('dineiz.com', PAPER_WIDTH / 2, y + (logoBase64 ? 10 : 4), { align: 'center' });
+  }
   doc.setTextColor(0);
 }
 
@@ -434,7 +439,7 @@ async function buildBill(data: any, isPaid: boolean) {
     + (hasDualTax ? 70 : 35)
     + (branding.logoUrl && branding.showLogoOnReceipt ? 28 : 0)
     + (!isPaid ? 8 : 0) // "DUE BILL" banner
-    + 30; // footer + "powered by"
+    + 35; // footer + "powered by" + dineiz.com
   const doc = createBaseDoc(estimatedHeight);
   let y = 10;
 

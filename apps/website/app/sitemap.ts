@@ -24,7 +24,6 @@ export default async function sitemap(): Promise<MetadataRoute.Sitemap> {
     { url: `${BASE}/press`, priority: 0.5, changeFrequency: 'monthly' },
     { url: `${BASE}/contact`, priority: 0.6, changeFrequency: 'monthly' },
     { url: `${BASE}/blog`, priority: 0.7, changeFrequency: 'daily' },
-    { url: `${BASE}/case-studies`, priority: 0.5, changeFrequency: 'monthly' },
     { url: `${BASE}/changelog`, priority: 0.4, changeFrequency: 'weekly' },
     { url: `${BASE}/careers`, priority: 0.4, changeFrequency: 'weekly' },
     { url: `${BASE}/partners`, priority: 0.4, changeFrequency: 'monthly' },
@@ -54,5 +53,9 @@ export default async function sitemap(): Promise<MetadataRoute.Sitemap> {
     changeFrequency: 'monthly' as const
   }))
 
-  return [...staticPages, ...dynamicBlogPages, ...dynamicCaseStudyPages]
+  const caseStudyIndex = caseStudies.length > 0
+    ? [{ url: `${BASE}/case-studies`, lastModified: now, priority: 0.5, changeFrequency: 'monthly' as const }]
+    : []
+
+  return [...staticPages, ...dynamicBlogPages, ...caseStudyIndex, ...dynamicCaseStudyPages]
 }

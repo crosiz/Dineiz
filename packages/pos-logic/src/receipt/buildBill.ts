@@ -129,7 +129,7 @@ function footerSection(order: PrintOrder): ReceiptSection {
   // in the PDF path. See pdfRenderer.ts for the small logo mark that sits
   // under this line specifically in the PDF output.
   lines.push({ kind: 'separator' });
-  lines.push({ kind: 'text', text: 'Powered by Dineiz', center: true });
+  lines.push({ kind: 'text', text: 'Powered by Dineiz - dineiz.com', center: true });
   return { name: 'footer', lines };
 }
 
