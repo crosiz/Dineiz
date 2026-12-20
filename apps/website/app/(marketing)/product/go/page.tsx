@@ -31,7 +31,7 @@ export default function GoPage() {
         <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 text-center">
           <span className="inline-block text-xs font-semibold uppercase tracking-widest text-brand-500 mb-4">Mobile POS</span>
           <h1 className="text-4xl sm:text-5xl font-bold text-gray-900 tracking-tight max-w-3xl mx-auto">
-            Free billing software for restaurants,{" "}<span className="text-brand-500">dhabas and food carts</span>
+            Free billing software for restaurants, dhabas and{" "}<span className="text-brand-500">food carts</span>
           </h1>
           <p className="text-lg text-gray-500 mt-4 max-w-xl mx-auto">Runs on any Android phone. No hardware cost. Start billing in 14 minutes.</p>
           <div className="mt-8 flex flex-col sm:flex-row justify-center gap-3">

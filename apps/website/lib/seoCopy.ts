@@ -173,8 +173,7 @@ export const SEO_COPY: Record<string, SeoCopy> = {
       "Dineiz Go is dhaba billing software that runs on an Android phone. Download the app, add your menu (roti, salan, daal, chai, whatever you sell), connect a Bluetooth printer, and every order gets a printed bill. The Go Free plan costs PKR 0 and covers up to 30 orders a day with one staff login. When the order book is closed for the day, a basic daily report shows the total.",
       "Dhabas and desi hotels can't depend on the internet, so billing keeps working offline and syncs when the signal comes back.",
       "Busier hotel? Go Pro (PKR 1,999 a month) has no daily order limit, keeps 30 days of reports and gives you two staff accounts. It also adds GST tax configuration, so the cash and card rates are applied for you. If you have tables, waiters and a kitchen, the Starter plan (PKR 2,999 a month) adds a tablet POS, a kitchen display and table management.",
-      "Paid plans start with a 14-day free trial. One honest note: Dineiz does not yet send bills live to FBR, PRA or SRB. That's on our roadmap.",
-      "Suggested Roman Urdu H2s for the page body - Kaise kaam karta hai: app download karein, menu dalein, printer jorein - Internet na ho tab bhi billing chalti rahe - Free se shuru karein, kaam barhe to upgrade karein"
+      "Paid plans start with a 14-day free trial. One honest note: Dineiz does not yet send bills live to FBR, PRA or SRB. That's on our roadmap."
     ],
     "faqs": [
       [
