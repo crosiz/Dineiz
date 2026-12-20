@@ -84,7 +84,7 @@ export default function RestaurantPage() {
           </div>
           
           <h1 className="text-[48px] md:text-[64px] font-extrabold text-[#1d1d1f] leading-[1.1] tracking-tight mb-6">
-            Restaurant management software for Pakistan,{" "}<span className="text-[#FF6B35]">from one counter to three branches</span>
+            Restaurant management software for Pakistan, from one counter to{" "}<span className="text-[#FF6B35]">three branches</span>
           </h1>
           
           <p className="text-[20px] text-[#6e6e73] font-medium leading-relaxed max-w-2xl mx-auto mb-10">

@@ -74,7 +74,7 @@ export default function POSPage() {
             Tablet POS System
           </span>
           <h1 className="text-4xl sm:text-5xl font-bold text-gray-900 tracking-tight max-w-3xl mx-auto">
-            Restaurant POS system for Pakistan:{" "}<span className="text-brand-500">tablet billing, kitchen display and tables</span>
+            Restaurant POS system for Pakistan: tablet billing, kitchen display and{" "}<span className="text-brand-500">tables</span>
           </h1>
           <p className="text-lg text-gray-500 mt-4 max-w-xl mx-auto leading-relaxed">
             Built for speed, accuracy, and reliability during peak dining hours in Pakistani restaurants.
