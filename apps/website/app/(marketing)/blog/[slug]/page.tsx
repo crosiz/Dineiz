@@ -45,7 +45,8 @@ export default async function BlogPostPage({ params }: PageProps) {
     post.description,
     `https://dineiz.com/blog/${post.slug}`,
     post.date,
-    post.author
+    post.author,
+    post.updated
   );
 
   return (
@@ -55,13 +56,13 @@ export default async function BlogPostPage({ params }: PageProps) {
         dangerouslySetInnerHTML={{ __html: JSON.stringify(articleSchema) }}
       />
 
-      <article className="bg-white py-16 lg:py-24">
+      <article className="bg-white py-8 sm:py-16 lg:py-24">
         <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
           
-          <div className="mb-12 pb-12 border-b border-gray-100">
+          <div className="mb-8 pb-8 sm:mb-12 sm:pb-12 border-b border-gray-100">
             <Link
               href="/blog"
-              className="inline-flex items-center gap-1.5 text-sm font-semibold text-gray-500 hover:text-brand-600 mb-8 transition-colors"
+              className="inline-flex items-center gap-1.5 text-sm font-semibold text-gray-500 hover:text-brand-600 mb-5 sm:mb-8 transition-colors"
             >
               <ArrowLeft size={16} /> Back to all articles
             </Link>
@@ -75,11 +76,11 @@ export default async function BlogPostPage({ params }: PageProps) {
                   <Clock size={16} /> {post.readTime}
                 </span>
                 <span className="text-sm text-gray-500 flex items-center gap-1.5 font-medium">
-                  <Calendar size={16} /> {post.date}
+                  <Calendar size={16} /> {post.updated ? `Updated ${post.updated}` : post.date}
                 </span>
               </div>
 
-              <h1 className="text-4xl sm:text-5xl lg:text-6xl font-extrabold text-gray-900 tracking-tight leading-[1.1] mb-6">
+              <h1 className="text-3xl sm:text-5xl lg:text-6xl font-extrabold text-gray-900 tracking-tight leading-[1.1] mb-6">
                 {post.title}
               </h1>
 
@@ -99,6 +100,21 @@ export default async function BlogPostPage({ params }: PageProps) {
                 className="prose prose-lg prose-brand max-w-none prose-headings:font-bold prose-a:font-semibold prose-img:rounded-xl"
                 dangerouslySetInnerHTML={{ __html: renderMarkdown(post.content) }}
               />
+
+              <div className="mt-12 rounded-2xl border border-brand-100 bg-brand-50 p-6 sm:p-8">
+                <p className="text-xl font-bold text-gray-900">Running a restaurant in Pakistan?</p>
+                <p className="mt-2 text-gray-600">
+                  Dineiz is restaurant POS software that keeps taking orders and printing bills when the internet goes down.
+                </p>
+                <div className="mt-5 flex flex-wrap gap-3">
+                  <Link href="/pricing" className="rounded-lg bg-brand-500 px-5 py-3 font-semibold text-white hover:bg-brand-600 transition-colors">
+                    See plans and prices
+                  </Link>
+                  <Link href="/contact" className="rounded-lg border border-gray-300 bg-white px-5 py-3 font-semibold text-gray-900 hover:border-brand-500 transition-colors">
+                    Talk to us
+                  </Link>
+                </div>
+              </div>
 
               {/* Author Card & Share */}
               <div className="mt-16 pt-8 border-t border-gray-100 flex flex-col sm:flex-row items-center justify-between gap-6">
