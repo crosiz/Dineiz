@@ -219,7 +219,8 @@ export function generateArticleSchema(
   description: string,
   url: string,
   datePublished: string,
-  authorName: string
+  authorName: string,
+  dateModified?: string
 ) {
   return {
     '@context': 'https://schema.org',
@@ -228,8 +229,9 @@ export function generateArticleSchema(
     description: description,
     url: url,
     datePublished: new Date(datePublished).toISOString(),
+    dateModified: new Date(dateModified || datePublished).toISOString(),
     author: {
-      '@type': 'Person',
+      '@type': authorName === 'Dineiz Team' ? 'Organization' : 'Person',
       name: authorName,
     },
     publisher: {

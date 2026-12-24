@@ -8,6 +8,7 @@ export interface BlogPost {
   title: string;
   description: string;
   date: string;
+  updated?: string;
   author: string;
   authorRole?: string;
   category: string;
@@ -69,6 +70,7 @@ export async function getAllBlogPosts(): Promise<BlogPost[]> {
         title: frontmatter.title || 'Untitled Post',
         description: frontmatter.description || '',
         date: frontmatter.date || new Date().toISOString().split('T')[0],
+        updated: frontmatter.updated,
         author: frontmatter.author || 'Dineiz Team',
         authorRole: frontmatter.authorRole || 'POS Specialist',
         category: frontmatter.category || 'Guide',
@@ -96,6 +98,7 @@ export async function getBlogPostBySlug(slug: string): Promise<BlogPost | null> 
     title: frontmatter.title || 'Untitled Post',
     description: frontmatter.description || '',
     date: frontmatter.date || new Date().toISOString().split('T')[0],
+    updated: frontmatter.updated,
     author: frontmatter.author || 'Dineiz Team',
     authorRole: frontmatter.authorRole || 'POS Specialist',
     category: frontmatter.category || 'Guide',
